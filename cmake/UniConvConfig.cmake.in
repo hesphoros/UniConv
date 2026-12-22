@@ -11,21 +11,16 @@ if(@UNICONV_USE_SIMDUTF@ AND (NOT @UNICONV_BUNDLE_DEPS@ OR @UNICONV_BUILD_SHARED
 endif()
 
 # libiconv-native's static export is needed only by unbundled static builds.
-# Load its targets directly: its 1.18 package config aliases an unnamespaced
-# build-tree target which does not exist in an installed package.
+# libiconv-native exports a single public target, Iconv::Iconv (libcharset is
+# compiled into it), so no separate charset target has to be resolved.
 if("@UNICONV_HAS_FETCHCONTENT_LIBICONV@" AND NOT @UNICONV_BUILD_SHARED@ AND NOT @UNICONV_BUNDLE_DEPS@)
-    if(NOT TARGET Iconv::iconv)
+    if(NOT TARGET Iconv::Iconv)
         include("@PACKAGE_CMAKE_INSTALL_LIBDIR@/cmake/iconv/iconvTargets.cmake")
     endif()
 endif()
 
 # Include the exported targets
 include("${CMAKE_CURRENT_LIST_DIR}/UniConvTargets.cmake")
-
-# Define the main target alias
-if(NOT TARGET UniConv::UniConv)
-    add_library(UniConv::UniConv ALIAS UniConv)
-endif()
 
 # Provide compatibility variables
 set(UNICONV_FOUND TRUE)

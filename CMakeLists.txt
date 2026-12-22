@@ -65,7 +65,7 @@ if(UNICONV_LIBICONV_SOURCE STREQUAL "FETCHCONTENT")
     FetchContent_Declare(
         libiconv
         GIT_REPOSITORY https://github.com/hesphoros/libiconv-native.git
-        GIT_TAG        b9cd1c13e385c0f9aebd0cba60eb50c250107105
+        GIT_TAG        a898a1e5d4678f950d07024182ca9d13b8d66c11
     )
     
     # libiconv 构建选项
@@ -276,10 +276,10 @@ target_compile_definitions(UniConv PRIVATE
 if(UNICONV_HAS_FETCHCONTENT_LIBICONV)
     if(UNICONV_BUNDLE_DEPS AND NOT UNICONV_BUILD_SHARED)
         # 合并模式：只确保编译顺序和头文件可用，不链接库（符号已合并进 UniConv）
-        add_dependencies(UniConv iconv charset)
+        add_dependencies(UniConv iconv)
     else()
         # 标准模式：链接 libiconv-native 提供的目标
-        target_link_libraries(UniConv PRIVATE iconv)
+        target_link_libraries(UniConv PRIVATE Iconv::Iconv)
     endif()
     
     # libiconv-native 的头文件需要 PUBLIC 暴露给使用 UniConv 的项目
@@ -330,7 +330,8 @@ if(UNICONV_BUNDLE_DEPS)
         # 收集需要合并的依赖目标
         set(_UNICONV_BUNDLE_TARGETS "")
         if(UNICONV_HAS_FETCHCONTENT_LIBICONV)
-            list(APPEND _UNICONV_BUNDLE_TARGETS iconv charset)
+            # libcharset is compiled into iconv by libiconv-native; no separate archive.
+            list(APPEND _UNICONV_BUNDLE_TARGETS iconv)
         endif()
         if(UNICONV_USE_SIMDUTF)
             list(APPEND _UNICONV_BUNDLE_TARGETS simdutf)

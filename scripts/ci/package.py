@@ -117,6 +117,16 @@ def add_notices(prefix, sources):
     shutil.copy2(ROOT / "doc/CI_and_Releases.md", prefix / "README.md")
 
 
+def verify_no_libcharset(prefix):
+    """libcharset is an internal part of libiconv-native and must not leak."""
+    leaked = [p for p in prefix.rglob("*") if p.is_file() and (
+        p.name == "localcharset.h" or re.match(r"^(lib)?charset\.(a|lib|so.*|dylib|dll)$", p.name))]
+    leaked += [p for p in prefix.rglob("*Targets*.cmake")
+               if re.search(r"(?<![-\w])charset(?![-\w])", p.read_text(encoding="utf-8", errors="ignore"))]
+    if leaked:
+        raise ValueError("libcharset leaked into the package: " + ", ".join(map(str, leaked)))
+
+
 def package(args, build, values, version, sources):
     systems = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}
     arches = {"x86_64": "x64", "AMD64": "x64", "arm64": "arm64", "aarch64": "arm64"}
@@ -136,6 +146,7 @@ def package(args, build, values, version, sources):
         installed = work / "original-prefix"
         prefix = work / "relocated package" / name
         run("cmake", "--install", build, "--config", "Release", "--prefix", installed)
+        verify_no_libcharset(installed)
         prefix.parent.mkdir()
         installed.rename(prefix)
         env = os.environ.copy()
