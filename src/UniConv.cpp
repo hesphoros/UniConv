@@ -20,7 +20,7 @@
 *
 *  @author   hesphoros
 *  @email    hesphoros@gmail.com
-*  @version  4.0.0
+*  @version  4.0.1
 *  @date     2026/10/15
 *  @license  MIT License
 *---------------------------------------------------------------------------*

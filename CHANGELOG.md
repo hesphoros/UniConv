@@ -1,5 +1,17 @@
 # 更新日志
 
+## v4.0.1 (2026-12-22)
+
+### 构建与依赖
+- libiconv-native 升级到 a898a1e：libcharset 直接编入 iconv，不再安装 `localcharset.h` 和独立 charset 库
+- 改为链接公共目标 `Iconv::Iconv`，合并/依赖列表移除 `charset`
+- `UniConvConfig.cmake` 修正 `Iconv::Iconv` 检测，移除无效的 ALIAS
+- 打包时校验 libcharset 未泄漏到安装目录
+
+### 平台
+- 新增 Linux arm64、Windows arm64 预编译包
+- 修复 MSVC ARM64 上无条件包含 x86 专用 `immintrin.h` 导致的编译失败
+
 ## v4.0.0 (2026-10-15)
 
 ### 编译期接口
