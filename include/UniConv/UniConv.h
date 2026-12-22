@@ -218,9 +218,16 @@
     #define UNICONV_HOT
     #define UNICONV_COLD
     #define UNICONV_FLATTEN
-    #define UNICONV_PREFETCH(addr, rw, locality) _mm_prefetch((const char*)(addr), _MM_HINT_T0)
-    // Include intrinsics for prefetch
-    #include <immintrin.h>
+    #if defined(_M_X64) || defined(_M_IX86) || defined(_M_ARM64EC)
+        #define UNICONV_PREFETCH(addr, rw, locality) _mm_prefetch((const char*)(addr), _MM_HINT_T0)
+        // Include intrinsics for prefetch
+        #include <immintrin.h>
+    #elif defined(_M_ARM64) || defined(_M_ARM)
+        #include <intrin.h>
+        #define UNICONV_PREFETCH(addr, rw, locality) __prefetch((const void*)(addr))
+    #else
+        #define UNICONV_PREFETCH(addr, rw, locality) ((void)(addr))
+    #endif
 #else
     #define UNICONV_LIKELY(x)    (x)
     #define UNICONV_UNLIKELY(x)  (x)
