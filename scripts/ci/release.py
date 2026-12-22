@@ -40,7 +40,8 @@ def checksums(directory, version):
         raise ValueError("Invalid version")
     prefix = "UniConv-" + version + "-"
     expected = {prefix + system + "-" + linkage + "-" + variant + extension
-                for system, extension in [("linux-x64", ".tar.gz"), ("windows-x64", ".zip"),
+                for system, extension in [("linux-x64", ".tar.gz"), ("linux-arm64", ".tar.gz"),
+                                          ("windows-x64", ".zip"), ("windows-arm64", ".zip"),
                                           ("macos-x64", ".tar.gz"), ("macos-arm64", ".tar.gz")]
                 for linkage in ["static", "shared"] for variant in ["scalar", "simd"]}
     expected.add(prefix + "sources.tar.gz")

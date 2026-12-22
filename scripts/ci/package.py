@@ -129,7 +129,7 @@ def verify_no_libcharset(prefix):
 
 def package(args, build, values, version, sources):
     systems = {"Linux": "linux", "Windows": "windows", "Darwin": "macos"}
-    arches = {"x86_64": "x64", "AMD64": "x64", "arm64": "arm64", "aarch64": "arm64"}
+    arches = {"x86_64": "x64", "AMD64": "x64", "ARM64": "arm64", "arm64": "arm64", "aarch64": "arm64"}
     actual = systems[platform.system()] + "-" + arches[platform.machine()]
     if args.platform != actual:
         raise ValueError("Package platform disagrees with the build host: " + actual)
@@ -228,7 +228,7 @@ def main():
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--version", default="")
-    parser.add_argument("--platform", choices=["linux-x64", "windows-x64", "macos-x64", "macos-arm64"])
+    parser.add_argument("--platform", choices=["linux-x64", "linux-arm64", "windows-x64", "windows-arm64", "macos-x64", "macos-arm64"])
     args = parser.parse_args()
     args.output_dir = args.output_dir.resolve()
     build = args.build_dir.resolve()

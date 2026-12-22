@@ -7,7 +7,9 @@
 | 平台 | GitHub Runner | 架构 | 工具链 / 运行环境 |
 | --- | --- | --- | --- |
 | Linux | `ubuntu-22.04` | x64 | GCC，glibc 2.35 或更新的兼容环境 |
+| Linux | `ubuntu-22.04-arm` | arm64 | GCC，glibc 2.35 或更新的兼容环境 |
 | Windows | `windows-2022` | x64 | VS 2022 MSVC，动态 CRT（`/MD`） |
+| Windows | `windows-11-arm` | arm64 | VS 2022 MSVC，动态 CRT（`/MD`） |
 | macOS | `macos-15-intel` | x64 | Apple Clang，最低 macOS 15.0 |
 | macOS | `macos-15` | arm64 | Apple Clang，最低 macOS 15.0 |
 
