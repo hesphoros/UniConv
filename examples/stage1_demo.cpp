@@ -1,7 +1,7 @@
 /**
  * @file stage1_demo.cpp
  * @brief UniConv Stage 1 高性能特性演示
- * @details 展示 StringBufferPool、CompactResult 特化和高性能转换方法
+ * @details 展示内部缓冲池、CompactResult 特化和高性能转换方法
  */
 
 #include <UniConv/UniConv.h>
@@ -35,7 +35,7 @@ auto Benchmark(const string& name, Func&& func, int iterations = 1000) {
 int main() {
     cout << "==============================================================\n";
     cout << "=   UniConv Stage 1 Performance Demo                         =\n";
-    cout << "=   StringBufferPool + CompactResult                         =\n";
+    cout << "=   Internal buffer pool + CompactResult                    =\n";
     cout << "==============================================================\n\n";
     
     auto converter = UniConv::Create();
@@ -79,8 +79,8 @@ int main() {
     }
     cout << endl;
     
-    // StringBufferPool 测试
-    cout << "=== StringBufferPool Test ===" << endl;
+    // Internal buffer pool statistics
+    cout << "=== Internal Buffer Pool Test ===" << endl;
     auto initial_stats = converter->GetPoolStatistics();
     cout << "Initial: active_buffers=" << initial_stats.active_buffers 
          << ", total_conversions=" << initial_stats.total_conversions << "\n" << endl;
@@ -138,7 +138,7 @@ int main() {
     
     cout << "Stage 1 demo completed!" << endl;
     cout << "Key optimization points:\n";
-    cout << "  • StringBufferPool: Reduces memory allocation overhead\n";
+    cout << "  • Internal buffer pool: Reduces memory allocation overhead\n";
     cout << "  • CompactResult specialization: Optimizes string operations\n";
     cout << "  • Smart size estimation: Reduces buffer expansion\n";
     cout << "  • Zero-copy output parameter API: Buffer reuse for hot paths\n";

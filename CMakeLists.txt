@@ -9,7 +9,7 @@ else()
 endif()
 
 project(UniConv
-    VERSION 4.0.1
+    VERSION 5.0.0
     DESCRIPTION "High-performance C++ character encoding conversion library"
     LANGUAGES C CXX
 )

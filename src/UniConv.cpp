@@ -20,7 +20,7 @@
 *
 *  @author   hesphoros
 *  @email    hesphoros@gmail.com
-*  @version  4.0.1
+*  @version  5.0.0
 *  @date     2026/10/15
 *  @license  MIT License
 *---------------------------------------------------------------------------*
@@ -42,6 +42,7 @@
 *****************************************************************************/
 
 #include <UniConv/UniConv.h>
+#include "UniConvInternal.h"
 
 #include <cmath>
 
@@ -746,20 +747,95 @@ inline StringResult ConvertUtf16BEToUtf8_SIMD(const std::string& input) noexcept
 
 } // anonymous namespace
 
-
+namespace {
 #if !UNICONV_NO_THREAD_LOCAL
-// Thread-local cache instance definition (only when thread_local is enabled)
-thread_local UniConv::ThreadLocalCache UniConv::t_cache;
+thread_local ThreadLocalCache g_thread_local_cache;
 #endif
 
+ThreadLocalCache& GetThreadLocalCache() noexcept {
 #if UNICONV_NO_THREAD_LOCAL
-UniConv::ThreadLocalCache& UniConv::GetDllThreadLocalCache() noexcept {
     static thread_local ThreadLocalCache cache;
     return cache;
-}
+#else
+    return g_thread_local_cache;
 #endif
+}
+}
 
-const std::string UniConv::m_encodingNames[] = {
+const CpuOptimizationInfo& CpuOptimization::GetInfo() noexcept {
+    static const CpuOptimizationInfo info = Detect();
+    return info;
+}
+
+bool CpuOptimization::HasSimdUtf() noexcept {
+#ifdef UNICONV_HAS_SIMDUTF
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::string CpuOptimization::GetOptimizationSummary() {
+    const auto& info = GetInfo();
+    std::ostringstream oss;
+    oss << "UniConv Optimization Info:\n";
+    oss << "  Hardware threads: " << info.hardware_threads << "\n";
+    oss << "  SIMD width: " << info.GetSimdWidth() << " bytes\n";
+    oss << "  SSE2: " << (info.has_sse2 ? "Yes" : "No") << "\n";
+    oss << "  SSE4.2: " << (info.has_sse4_2 ? "Yes" : "No") << "\n";
+    oss << "  AVX2: " << (info.has_avx2 ? "Yes" : "No") << "\n";
+    oss << "  AVX-512: " << (info.has_avx512f ? "Yes" : "No") << "\n";
+    oss << "  NEON: " << (info.has_neon ? "Yes" : "No") << "\n";
+    oss << "  simdutf: " << (HasSimdUtf() ? "Enabled" : "Disabled") << "\n";
+    oss << "  Cache line: " << info.cache_line_size << " bytes\n";
+    oss << "  Page size: " << info.page_size << " bytes\n";
+    return oss.str();
+}
+
+CpuOptimizationInfo CpuOptimization::Detect() noexcept {
+    CpuOptimizationInfo info;
+    info.hardware_threads = std::thread::hardware_concurrency();
+    if (info.hardware_threads == 0) info.hardware_threads = 4;
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+    int cpu_info[4] = {0};
+    __cpuid(cpu_info, 0);
+    const int max_id = cpu_info[0];
+    if (max_id >= 1) {
+        __cpuid(cpu_info, 1);
+        info.has_sse2 = (cpu_info[3] & (1 << 26)) != 0;
+        info.has_sse4_1 = (cpu_info[2] & (1 << 19)) != 0;
+        info.has_sse4_2 = (cpu_info[2] & (1 << 20)) != 0;
+        info.has_avx = (cpu_info[2] & (1 << 28)) != 0;
+    }
+    if (max_id >= 7) {
+        __cpuidex(cpu_info, 7, 0);
+        info.has_avx2 = (cpu_info[1] & (1 << 5)) != 0;
+        info.has_avx512f = (cpu_info[1] & (1 << 16)) != 0;
+    }
+    SYSTEM_INFO sys_info;
+    GetSystemInfo(&sys_info);
+    info.page_size = sys_info.dwPageSize;
+#elif defined(__GNUC__) && (defined(__x86_64__) || defined(__i386__))
+    info.has_sse2 = __builtin_cpu_supports("sse2");
+    info.has_sse4_1 = __builtin_cpu_supports("sse4.1");
+    info.has_sse4_2 = __builtin_cpu_supports("sse4.2");
+    info.has_avx = __builtin_cpu_supports("avx");
+    info.has_avx2 = __builtin_cpu_supports("avx2");
+    info.has_avx512f = __builtin_cpu_supports("avx512f");
+#if defined(__linux__)
+    info.page_size = sysconf(_SC_PAGESIZE);
+#endif
+#elif defined(__ARM_NEON) || defined(__aarch64__)
+    info.has_neon = true;
+#if defined(__linux__)
+    info.page_size = sysconf(_SC_PAGESIZE);
+#endif
+#endif
+    return info;
+}
+
+const std::string g_encodingNames[] = {
     #define X(name, str) str,
     #include <UniConv/encodings.inc>
     #undef X
@@ -771,10 +847,15 @@ namespace {
     std::mutex g_defaultEncodingMutex;
 }
 
-std::string UniConv::m_defaultEncoding = {}; // Legacy static member (deprecated, kept for compatibility)
+std::string g_defaultEncoding = {}; // Legacy static member (deprecated, kept for compatibility)
 
-/**************************  === UniConv m_encodingMap ===  ***************************/
-const std::unordered_map<std::uint16_t, UniConv::EncodingInfo> UniConv::m_encodingMap = {
+struct EncodingInfo {
+    std::string dotNetName;
+    std::string extra_info;
+};
+
+/**************************  === UniConv g_encodingMap ===  ***************************/
+const std::unordered_map<std::uint16_t, EncodingInfo> g_encodingMap = {
     {37,     {"IBM037",       "IBM EBCDIC US-Canada"}},
     {437,    {"IBM437",       "OEM United States"}},
     {850,    {"IBM850",       "OEM Multilingual Latin 1; Western European (DOS)"}},
@@ -822,8 +903,8 @@ const std::unordered_map<std::uint16_t, UniConv::EncodingInfo> UniConv::m_encodi
     {65001,  {"UTF-8",        "Unicode (UTF-8)"}}
 };
 
-/**************************  === UniConv m_encodingToCodePageMap ===  ***************************/
-const std::unordered_map<std::string, std::uint16_t> UniConv::m_encodingToCodePageMap = {
+/**************************  === UniConv g_encodingToCodePageMap ===  ***************************/
+const std::unordered_map<std::string, std::uint16_t> g_encodingToCodePageMap = {
     {"UTF-8",                  65001},    // Unicode (UTF-8)
     {"ANSI_X3.4-1968",         20127},    // US-ASCII
     {"ISO-8859-1",             28591},    // Latin-1
@@ -933,6 +1014,10 @@ const std::unordered_map<std::string, std::uint16_t> UniConv::m_encodingToCodePa
 
 
 
+UniConv::UniConv() : m_impl_(std::make_unique<Impl>()) {}
+
+UniConv::~UniConv() = default;
+
 void UniConv::SetDefaultEncoding(const std::string& encoding) noexcept
 {
     // Thread-safe implementation using atomic pointer and mutex
@@ -951,7 +1036,7 @@ void UniConv::SetDefaultEncoding(const std::string& encoding) noexcept
     delete old_ptr;
     
     // Update legacy static member for backward compatibility
-    this->m_defaultEncoding = encoding;
+    g_defaultEncoding = encoding;
 }
 
 
@@ -960,8 +1045,8 @@ std::string UniConv::GetCurrentSystemEncoding() noexcept
 {
 #if !UNICONV_NO_THREAD_LOCAL
     // Check thread-local cache first (fast path)
-    if (t_cache.system_encoding_cached) {
-        return t_cache.system_encoding;
+    if (GetThreadLocalCache().system_encoding_cached) {
+        return GetThreadLocalCache().system_encoding;
     }
 #else
     // Without thread_local, always compute dynamically
@@ -969,14 +1054,14 @@ std::string UniConv::GetCurrentSystemEncoding() noexcept
 #endif
     
     // Check default encoding - need a static default since this is a static function
-    // For static functions, we cannot access instance members like m_defaultEncoding
+    // For static functions, we cannot access instance members like g_defaultEncoding
     // So we'll compute the system encoding each time when UNICONV_NO_THREAD_LOCAL is defined
     
 	std::stringstream ss;
 #ifdef _WIN32
 	UINT codePage = GetACP();
-	auto it = m_encodingMap.find(codePage);
-	if (it != m_encodingMap.end())
+	auto it = g_encodingMap.find(codePage);
+	if (it != g_encodingMap.end())
         ss << it->second.dotNetName;
 
 #endif // _WIN32
@@ -991,10 +1076,10 @@ std::string UniConv::GetCurrentSystemEncoding() noexcept
 	
 #if !UNICONV_NO_THREAD_LOCAL	
 	// Cache the result in thread-local storage
-	t_cache.system_encoding = ss.str();
-	t_cache.system_encoding_cached = true;
+	GetThreadLocalCache().system_encoding = ss.str();
+	GetThreadLocalCache().system_encoding_cached = true;
 	
-	return t_cache.system_encoding;
+	return GetThreadLocalCache().system_encoding;
 #else
 	// Return directly without caching when thread_local is disabled
 	return ss.str();
@@ -1009,8 +1094,8 @@ std::uint16_t UniConv::GetCurrentSystemEncodingCodePage() noexcept {
 #elif defined(__linux__) || defined(__APPLE__)
 	const std::string encoding = GetEnvironmentCodeSet();
 	if (!encoding.empty()) {
-		auto it = m_encodingToCodePageMap.find(encoding);
-		if (it != m_encodingToCodePageMap.end())
+		auto it = g_encodingToCodePageMap.find(encoding);
+		if (it != g_encodingToCodePageMap.end())
 			return it->second;
 	}
 	return 0;
@@ -1021,8 +1106,8 @@ std::uint16_t UniConv::GetCurrentSystemEncodingCodePage() noexcept {
 
 std::string  UniConv::GetEncodingNameByCodePage(std::uint16_t codePage) noexcept
 {
-	auto it = m_encodingMap.find(codePage);
-	if (it != m_encodingMap.end())
+	auto it = g_encodingMap.find(codePage);
+	if (it != g_encodingMap.end())
 		return it->second.dotNetName;
 	else
 		return "Encoding not found.";
@@ -1494,7 +1579,7 @@ namespace {
 std::string CanonicalEncodingNameForIconv(const char* encoding);
 }
 
-UniConv::IconvSharedPtr UniConv::GetIconvDescriptor(const char* fromcode, const char* tocode)
+std::shared_ptr<void> UniConv::GetIconvDescriptor(const char* fromcode, const char* tocode)
 {
 	if (UNICONV_UNLIKELY(!fromcode || !tocode)) {
         return nullptr;
@@ -1506,12 +1591,12 @@ UniConv::IconvSharedPtr UniConv::GetIconvDescriptor(const char* fromcode, const 
     // iconv descriptors carry mutable conversion state. Keep them in a
     // per-thread cache so concurrent calls never operate on the same handle.
     bool cache_hit = false;
-    IconvSharedPtr descriptor = GetCache().GetOrCreateIconvDescriptor(
+    std::shared_ptr<void> descriptor = GetThreadLocalCache().GetOrCreateIconvDescriptor(
         canonical_from.c_str(), canonical_to.c_str(), &cache_hit);
     if (cache_hit) {
-        m_cacheHitCount.fetch_add(1, std::memory_order_relaxed);
+        m_impl_->cacheHitCount.fetch_add(1, std::memory_order_relaxed);
     } else {
-        m_cacheMissCount.fetch_add(1, std::memory_order_relaxed);
+        m_impl_->cacheMissCount.fetch_add(1, std::memory_order_relaxed);
     }
     return descriptor;
 }
@@ -1568,7 +1653,7 @@ std::pair<UniConv::BomEncoding, std::wstring_view> UniConv::DetectAndRemoveBom(c
 std::string UniConv::ToString(UniConv::Encoding  enc) noexcept {
     int idx = static_cast<int>(enc);
     if (idx >= 0 && idx < static_cast<int>(Encoding::count))
-        return m_encodingNames[idx];
+        return g_encodingNames[idx];
     return {};
 }
 
@@ -1647,14 +1732,14 @@ StringResult UniConv::ConvertEncodingFast(const std::string& input,const char* f
 
 const char* UniConv::GetEncodingNamePtr(int codepage) noexcept {
     // 预测codepage存在于映射中
-    auto it = m_encodingMap.find(static_cast<std::uint16_t>(codepage));
-    return UNICONV_LIKELY(it != m_encodingMap.end()) ? it->second.dotNetName.c_str() : nullptr;
+    auto it = g_encodingMap.find(static_cast<std::uint16_t>(codepage));
+    return UNICONV_LIKELY(it != g_encodingMap.end()) ? it->second.dotNetName.c_str() : nullptr;
 }
 
 StringViewResult UniConv::GetEncodingNameFast(int codepage) noexcept {
     // 预测codepage存在于映射中
-    auto it = m_encodingMap.find(static_cast<std::uint16_t>(codepage));
-    if (UNICONV_LIKELY(it != m_encodingMap.end())) {
+    auto it = g_encodingMap.find(static_cast<std::uint16_t>(codepage));
+    if (UNICONV_LIKELY(it != g_encodingMap.end())) {
         return StringViewResult::Success(std::string_view{it->second.dotNetName});
     } else {
         return StringViewResult::Failure(ErrorCode::EncodingNotFound);
@@ -1668,8 +1753,8 @@ IntResult UniConv::GetSystemCodePageFast() noexcept {
 #elif defined(__linux__) || defined(__APPLE__)
     const std::string encoding = GetEnvironmentCodeSet();
     if (!encoding.empty()) {
-        auto it = m_encodingToCodePageMap.find(encoding);
-        if (it != m_encodingToCodePageMap.end()) {
+        auto it = g_encodingToCodePageMap.find(encoding);
+        if (it != g_encodingToCodePageMap.end()) {
             return IntResult::Success(static_cast<int>(it->second));
         }
     }
@@ -1878,13 +1963,13 @@ bool UniConv::IsValidEncodingName(const char* encoding) noexcept {
         std::unordered_set<std::string> valid_set;
         valid_set.reserve(256);  // 预留足够空间
         
-        // 从 m_encodingMap 提取标准编码名称
-        for (const auto& [cp, info] : m_encodingMap) {
+        // 从 g_encodingMap 提取标准编码名称
+        for (const auto& [cp, info] : g_encodingMap) {
             valid_set.insert(NormalizeEncodingNameForValidation(info.dotNetName));
         }
         
-        // 从 m_encodingToCodePageMap 提取所有已知编码
-        for (const auto& [name, cp] : m_encodingToCodePageMap) {
+        // 从 g_encodingToCodePageMap 提取所有已知编码
+        for (const auto& [name, cp] : g_encodingToCodePageMap) {
             valid_set.insert(NormalizeEncodingNameForValidation(name));
         }
         
@@ -1956,9 +2041,14 @@ constexpr int UniConv::GetEncodingMultiplier(const char* encoding) noexcept {
     return 4;
 }
 
-StringResult UniConv::ConvertEncodingInternal(const std::string& input,const char* fromEncoding,const char* toEncoding,StringBufferPool::BufferLease& buffer_lease,size_t estimated_size) noexcept {
+StringResult UniConv::ConvertEncodingInternal(const std::string& input,const char* fromEncoding,const char* toEncoding,size_t estimated_size) noexcept {
     // 更新统计
-    m_totalConversions.fetch_add(1, std::memory_order_relaxed);
+    m_impl_->totalConversions.fetch_add(1, std::memory_order_relaxed);
+
+    auto buffer_lease = m_impl_->stringBufferPool.acquire(estimated_size);
+    if (!buffer_lease.valid()) {
+        return StringResult::Failure(ErrorCode::OutOfMemory);
+    }
 
     // 获取缓冲区
     std::string& result = buffer_lease.get();
@@ -2073,13 +2163,7 @@ std::vector<StringResult> UniConv::ConvertEncodingBatch(const std::vector<std::s
         
         size_t estimated = EstimateOutputSizeById(input.size(), from_raw, to_raw);
         
-        auto buffer_lease = m_stringBufferPool.acquire(estimated);
-        if (!buffer_lease.valid()) {
-            results.emplace_back(StringResult::Failure(ErrorCode::OutOfMemory));
-            continue;
-        }
-        
-        results.emplace_back(ConvertEncodingInternal(input, fromEncoding, toEncoding, buffer_lease, estimated));
+        results.emplace_back(ConvertEncodingInternal(input, fromEncoding, toEncoding, estimated));
     }
     
     return results;
@@ -2087,9 +2171,9 @@ std::vector<StringResult> UniConv::ConvertEncodingBatch(const std::vector<std::s
 
 UniConv::PoolStats UniConv::GetPoolStatistics() const {
     PoolStats stats;
-    stats.active_buffers = m_stringBufferPool.GetActiveBuffers();
-    stats.total_conversions = m_totalConversions.load(std::memory_order_relaxed);
-    stats.cache_hits = m_poolCacheHits.load(std::memory_order_relaxed);
+    stats.active_buffers = m_impl_->stringBufferPool.GetActiveBuffers();
+    stats.total_conversions = m_impl_->totalConversions.load(std::memory_order_relaxed);
+    stats.cache_hits = m_impl_->poolCacheHits.load(std::memory_order_relaxed);
     
     // 计算缓存命中率
     if (stats.total_conversions > 0) {
@@ -2098,10 +2182,10 @@ UniConv::PoolStats UniConv::GetPoolStatistics() const {
         stats.hit_rate = 0.0;
     }
     
-    auto& cache = GetCache();
+    auto& cache = GetThreadLocalCache();
     stats.iconv_cache_size = cache.Size();
-    stats.iconv_cache_hits = m_cacheHitCount.load(std::memory_order_relaxed);
-    stats.iconv_cache_misses = m_cacheMissCount.load(std::memory_order_relaxed);
+    stats.iconv_cache_hits = m_impl_->cacheHitCount.load(std::memory_order_relaxed);
+    stats.iconv_cache_misses = m_impl_->cacheMissCount.load(std::memory_order_relaxed);
     stats.iconv_cache_evictions = cache.EvictionCount();
     
     // 计算iconv命中率
@@ -2386,11 +2470,11 @@ CompactResult<std::wstring> UniConv::ToWStringFromU16StringEx(const std::u16stri
 //----------------------------------------------------------------------------------------------------------------------
 
 void UniConv::SetApiLayerMode(ApiLayerMode mode) noexcept {
-    m_apiLayerMode.store(mode, std::memory_order_relaxed);
+    m_impl_->apiLayerMode.store(mode, std::memory_order_relaxed);
 }
 
 UniConv::ApiLayerMode UniConv::GetApiLayerMode() const noexcept {
-    return m_apiLayerMode.load(std::memory_order_relaxed);
+    return m_impl_->apiLayerMode.load(std::memory_order_relaxed);
 }
 
 bool UniConv::ConvertEncodingStateless(const std::string& input, const char* fromEncoding, const char* toEncoding, std::string& output) noexcept {

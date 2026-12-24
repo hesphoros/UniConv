@@ -16,7 +16,6 @@
 #include <thread>
 #include <atomic>
 #include <numeric>
-#include <stdexcept>
 
 // ============================================================================
 // 测试夹具
@@ -34,16 +33,6 @@ protected:
     const std::string chinese_text = "\xe4\xbd\xa0\xe5\xa5\xbd\xe4\xb8\x96\xe7\x95\x8c"; // 你好世界
     const std::string emoji_text   = "\xf0\x9f\x98\x80\xf0\x9f\x8c\x8d\xf0\x9f\x9a\x80"; // 😀🌍🚀
 };
-
-TEST(ThreadPoolTest, ParallelForReportsWorkerException) {
-    ThreadPool pool(2);
-    const bool success = pool.ParallelFor(4, [](size_t start, size_t) {
-        if (start == 0) {
-            throw std::runtime_error("worker failure");
-        }
-    });
-    EXPECT_FALSE(success);
-}
 
 TEST_F(RobustnessTest, EncodingNamesAcceptCaseAndSeparatorVariants) {
     const std::string input = "alias";

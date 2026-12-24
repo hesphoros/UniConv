@@ -25,7 +25,7 @@ UniConv 将 GNU libiconv 的编码广度（180+ 种字符集）与现代 C++ 高
 - **SIMD 加速** — 可选 [simdutf](https://github.com/simdutf/simdutf) 集成，UTF-8/16 互转 **3.3~5.1 GB/s**（4~12.5x 加速）
 - **多核并行批处理** — 4096 条数据并行转换达 **10.76 GB/s**（17.7x 加速比）
 - **线程安全缓存** — 每个线程独立维护编码转换描述符和 O(1) LRU 缓存
-- **零拷贝 I/O** — `string_view` 直传 iconv + `BufferLease` 零拷贝输出 + iconv 直写 `std::string`
+- **低分配 I/O** — `string_view` 直传 iconv + 内部缓冲池复用 + iconv 直写 `std::string`
 - **线程安全** — 所有公共 API 均可多线程直接调用
 - **跨平台** — Windows / Linux / macOS，支持 FetchContent / 源码内嵌
 

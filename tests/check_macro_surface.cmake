@@ -13,6 +13,11 @@ set(FORBIDDEN_PATTERNS
     "__UNICONV_H__"
     "warning\\([^\\n]*4819"
     "(^|[^A-Za-z0-9_])CPP_STANDARD([^A-Za-z0-9_]|$)"
+    "#include[ \t]+<iconv\\.h>"
+    "class[ \t]+ThreadPool"
+    "class[ \t]+StringBufferPool"
+    "struct[ \t]+ThreadLocalCache"
+    "std::future"
 )
 
 foreach(FORBIDDEN_PATTERN IN LISTS FORBIDDEN_PATTERNS)
