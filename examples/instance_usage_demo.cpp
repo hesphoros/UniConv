@@ -17,6 +17,7 @@
 #include <memory>
 #include <vector>
 #include <thread>
+#include <chrono>
 #include <UniConv/UniConv.h>
 
 using namespace std;

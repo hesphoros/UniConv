@@ -28,6 +28,7 @@
 
 - 将线程池、分层缓冲池、iconv 线程局部缓存、CPU 检测实现和实例统计迁移到 `src/UniConvInternal.h`，公共 `UniConv.h` 通过 PImpl 只保留公开 API 和状态句柄。
 - 公共头文件不再包含 iconv、线程池、缓冲池和缓存实现所需的内部类型。直接使用 `ThreadPool`、`StringBufferPool` 或 `UniConvThreadPool` 的代码需要迁移到批处理 API。
+- 修复 Windows x64 和 ARM64 GitHub Actions 示例构建，示例显式包含使用到的 `<chrono>`。
 - 删除 `vcpkg-port/` 中的 port、manifests 和本地测试指南，清理 README 的 vcpkg 安装说明及 CMake 的 vcpkg 专用安装分支，停止维护本仓库的 vcpkg 发布支持。
 - 移除不再使用的 parallel-hashmap（phmap）依赖，包括公共头文件引用、查找/下载配置、测试 include 路径和依赖头文件安装。
 - 更新打包脚本，不再收集 phmap 源码与许可证，也不再生成 phmap 离线构建参数；同步更新依赖和发布文档。
