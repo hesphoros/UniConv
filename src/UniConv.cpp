@@ -365,13 +365,14 @@ inline bool IsAllAscii(const std::string& input) noexcept {
     // 使用 64 位批量检查（每次检查 8 字节）
     // 如果任何字节的最高位为 1，则 OR 结果的对应位也为 1
     if (len >= 8) {
-        const uint64_t* ptr64 = reinterpret_cast<const uint64_t*>(data);
         const size_t count64 = len / 8;
         
         for (size_t j = 0; j < count64; ++j) {
+            uint64_t word;
+            std::memcpy(&word, data + j * 8, sizeof(word));
             // 检查是否有任何字节 >= 0x80
             // 0x8080808080808080 是每个字节最高位的掩码
-            if (ptr64[j] & 0x8080808080808080ULL) {
+            if (word & 0x8080808080808080ULL) {
                 return false;
             }
         }
@@ -1489,21 +1490,24 @@ std::wstring UniConv::ToWStringFromU16String(const char16_t* input)
 
 // ===================== Error Handling Related =====================
 
+namespace {
+std::string CanonicalEncodingNameForIconv(const char* encoding);
+}
+
 UniConv::IconvSharedPtr UniConv::GetIconvDescriptor(const char* fromcode, const char* tocode)
 {
 	if (UNICONV_UNLIKELY(!fromcode || !tocode)) {
         return nullptr;
     }
 
-    const size_t from_len = strlen(fromcode);
-    const size_t to_len = strlen(tocode);
-    const uint64_t key = detail::MakeEncodingPairKey(fromcode, from_len, tocode, to_len);
+    const std::string canonical_from = CanonicalEncodingNameForIconv(fromcode);
+    const std::string canonical_to = CanonicalEncodingNameForIconv(tocode);
 
     // iconv descriptors carry mutable conversion state. Keep them in a
     // per-thread cache so concurrent calls never operate on the same handle.
     bool cache_hit = false;
     IconvSharedPtr descriptor = GetCache().GetOrCreateIconvDescriptor(
-        key, fromcode, tocode, &cache_hit);
+        canonical_from.c_str(), canonical_to.c_str(), &cache_hit);
     if (cache_hit) {
         m_cacheHitCount.fetch_add(1, std::memory_order_relaxed);
     } else {
@@ -1814,6 +1818,55 @@ size_t UniConv::EstimateOutputSizeById(size_t input_size, uint8_t from_raw, uint
     return std::clamp(static_cast<size_t>(estimated), MIN_BUFFER_SIZE, MAX_REASONABLE_SIZE);
 }
 
+namespace {
+std::string NormalizeEncodingNameForValidation(std::string_view encoding) {
+    std::string normalized;
+    normalized.reserve(encoding.size());
+    for (const char ch : encoding) {
+        if (ch == '-' || ch == '_') {
+            continue;
+        }
+        normalized.push_back((ch >= 'a' && ch <= 'z')
+            ? static_cast<char>(ch - ('a' - 'A'))
+            : ch);
+    }
+    return normalized;
+}
+
+std::string CanonicalEncodingNameForIconv(const char* encoding) {
+    const std::string normalized = NormalizeEncodingNameForValidation(encoding ? encoding : "");
+    if (normalized == "UTF8") return "UTF-8";
+    if (normalized == "UTF16") return "UTF-16";
+    if (normalized == "UTF16LE") return "UTF-16LE";
+    if (normalized == "UTF16BE") return "UTF-16BE";
+    if (normalized == "UTF32") return "UTF-32";
+    if (normalized == "UTF32LE") return "UTF-32LE";
+    if (normalized == "UTF32BE") return "UTF-32BE";
+    if (normalized == "USASCII" || normalized == "ASCII" || normalized == "ANSIX34") return "ASCII";
+    if (normalized == "LATIN1") return "ISO-8859-1";
+    if (normalized == "LATIN9") return "ISO-8859-15";
+    if (normalized.rfind("ISO8859", 0) == 0 && normalized.size() > 7) {
+        return "ISO-8859-" + normalized.substr(7);
+    }
+    if (normalized.rfind("WINDOWS125", 0) == 0 && normalized.size() > 10) {
+        return "WINDOWS-125" + normalized.substr(10);
+    }
+    if (normalized == "SHIFTJIS" || normalized == "SJIS") return "SHIFT_JIS";
+    if (normalized == "EUCJP") return "EUC-JP";
+    if (normalized == "EUCKR") return "EUC-KR";
+    if (normalized == "EUCCN") return "EUC-CN";
+    if (normalized == "EUCTW") return "EUC-TW";
+    if (normalized == "ISO2022JP") return "ISO-2022-JP";
+    if (normalized == "ISO2022KR") return "ISO-2022-KR";
+    if (normalized == "ISO2022CN") return "ISO-2022-CN";
+    if (normalized == "HZGB2312") return "HZ-GB-2312";
+    if (normalized == "TIS620") return "TIS-620";
+    if (normalized == "KOI8R") return "KOI8-R";
+    if (normalized == "KOI8U") return "KOI8-U";
+    return encoding ? std::string(encoding) : std::string{};
+}
+}
+
 bool UniConv::IsValidEncodingName(const char* encoding) noexcept {
     if (UNICONV_UNLIKELY(!encoding || strlen(encoding) == 0)) {
         return false;
@@ -1827,12 +1880,12 @@ bool UniConv::IsValidEncodingName(const char* encoding) noexcept {
         
         // 从 m_encodingMap 提取标准编码名称
         for (const auto& [cp, info] : m_encodingMap) {
-            valid_set.insert(info.dotNetName);
+            valid_set.insert(NormalizeEncodingNameForValidation(info.dotNetName));
         }
         
         // 从 m_encodingToCodePageMap 提取所有已知编码
         for (const auto& [name, cp] : m_encodingToCodePageMap) {
-            valid_set.insert(name);
+            valid_set.insert(NormalizeEncodingNameForValidation(name));
         }
         
         // 添加常见别名和大小写变体
@@ -1860,14 +1913,13 @@ bool UniConv::IsValidEncodingName(const char* encoding) noexcept {
         };
         
         for (const char* alias : common_aliases) {
-            valid_set.insert(alias);
+            valid_set.insert(NormalizeEncodingNameForValidation(alias));
         }
         
         return valid_set;
     }();
     
-    // 直接查找，避免前缀匹配和字符验证的开销
-    return valid_encodings.find(encoding) != valid_encodings.end();
+    return valid_encodings.find(NormalizeEncodingNameForValidation(encoding)) != valid_encodings.end();
 }
 
 constexpr int UniConv::GetEncodingMultiplier(const char* encoding) noexcept {
@@ -1930,7 +1982,13 @@ StringResult UniConv::ConvertEncodingInternal(const std::string& input,const cha
     if (status != ErrorCode::Success) {
         return StringResult::Failure(status);
     }
-    return StringResult::Success(std::move(result));
+    // Copy the result out while the lease remains alive so its reserved
+    // capacity stays available to the pool for the next conversion.
+    try {
+        return StringResult::Success(result);
+    } catch (...) {
+        return StringResult::Failure(ErrorCode::OutOfMemory);
+    }
 }
 
 //----------------------------------------------------------------------------------------------------------------------
@@ -2417,7 +2475,9 @@ ErrorCode UniConv::ConvertEncodingStatelessFast(std::string_view input, const ch
     }
 #endif
 
-    iconv_t cd = iconv_open(toEncoding, fromEncoding);
+    const std::string canonical_from = CanonicalEncodingNameForIconv(fromEncoding);
+    const std::string canonical_to = CanonicalEncodingNameForIconv(toEncoding);
+    iconv_t cd = iconv_open(canonical_to.c_str(), canonical_from.c_str());
     if (UNICONV_UNLIKELY(cd == reinterpret_cast<iconv_t>(-1))) {
         return ErrorCode::ConversionFailed;
     }
@@ -3009,7 +3069,7 @@ std::vector<StringResult> UniConv::ConvertEncodingBatchParallel(
             return results;
         }
 
-        pool.ParallelFor(inputs.size(),
+        const bool parallel_ok = pool.ParallelFor(inputs.size(),
             [this, &inputs, &results, fromEncoding, toEncoding](size_t start, size_t end) {
                 for (size_t i = start; i < end; ++i) {
                     std::string output;
@@ -3021,6 +3081,12 @@ std::vector<StringResult> UniConv::ConvertEncodingBatchParallel(
             },
             min_chunk_size
         );
+
+        if (!parallel_ok) {
+            for (auto& result : results) {
+                result = StringResult::Failure(ErrorCode::InternalError);
+            }
+        }
 
         return results;
     }
@@ -3068,7 +3134,7 @@ std::vector<StringResult> UniConv::ConvertEncodingBatchParallel(
     const uint8_t from_raw   = static_cast<uint8_t>(from_id);
     const uint8_t to_raw     = static_cast<uint8_t>(to_id);
 
-    pool.ParallelFor(inputs.size(), 
+    const bool parallel_ok = pool.ParallelFor(inputs.size(),
         [this, &inputs, &results, fromEncoding, toEncoding,
          same_encoding, both_ascii, from_raw, to_raw](size_t start, size_t end) {
 
@@ -3105,6 +3171,12 @@ std::vector<StringResult> UniConv::ConvertEncodingBatchParallel(
         }, 
         min_chunk_size
     );
+
+    if (!parallel_ok) {
+        for (auto& result : results) {
+            result = StringResult::Failure(ErrorCode::InternalError);
+        }
+    }
     
     return results;
 }
@@ -3148,7 +3220,7 @@ bool UniConv::ConvertEncodingBatchParallel(
         }
 
         std::atomic<bool> all_success{true};
-        pool.ParallelFor(inputs.size(),
+        const bool parallel_ok = pool.ParallelFor(inputs.size(),
             [this, &inputs, &outputs, &all_success, fromEncoding, toEncoding](size_t start, size_t end) {
                 bool chunk_success = true;
                 for (size_t i = start; i < end; ++i) {
@@ -3164,6 +3236,10 @@ bool UniConv::ConvertEncodingBatchParallel(
             },
             min_chunk_size
         );
+
+        if (!parallel_ok) {
+            all_success.store(false, std::memory_order_relaxed);
+        }
 
         return all_success.load(std::memory_order_relaxed);
     }
@@ -3203,7 +3279,7 @@ bool UniConv::ConvertEncodingBatchParallel(
 
     std::atomic<bool> all_success{true};
     
-    pool.ParallelFor(inputs.size(),
+    const bool parallel_ok = pool.ParallelFor(inputs.size(),
         [this, &inputs, &outputs, &all_success, fromEncoding, toEncoding,
          same_encoding, both_ascii, from_raw, to_raw](size_t start, size_t end) {
 
@@ -3245,6 +3321,10 @@ bool UniConv::ConvertEncodingBatchParallel(
         },
         min_chunk_size
     );
+
+    if (!parallel_ok) {
+        all_success.store(false, std::memory_order_relaxed);
+    }
     
     return all_success.load(std::memory_order_relaxed);
 }

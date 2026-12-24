@@ -660,26 +660,35 @@ public:
      * @param min_chunk_size Minimum items per chunk (default: 1)
      */
     template<typename F>
-    void ParallelFor(size_t total_items, F&& task_func, size_t min_chunk_size = 1) {
-        if (total_items == 0) return;
+    bool ParallelFor(size_t total_items, F&& task_func, size_t min_chunk_size = 1) {
+        if (total_items == 0) return true;
         
         size_t num_threads = workers_.size();
         size_t chunk_size = (std::max)(min_chunk_size, (total_items + num_threads - 1) / num_threads);
         
+        bool all_success = true;
         std::vector<std::future<void>> futures;
-        futures.reserve((total_items + chunk_size - 1) / chunk_size);
-        
-        for (size_t start = 0; start < total_items; start += chunk_size) {
-            size_t end = (std::min)(start + chunk_size, total_items);
-            futures.emplace_back(Submit([&task_func, start, end]() {
-                task_func(start, end);
-            }));
+        try {
+            futures.reserve((total_items + chunk_size - 1) / chunk_size);
+            for (size_t start = 0; start < total_items; start += chunk_size) {
+                size_t end = (std::min)(start + chunk_size, total_items);
+                futures.emplace_back(Submit([&task_func, start, end]() {
+                    task_func(start, end);
+                }));
+            }
+        } catch (...) {
+            all_success = false;
         }
-        
-        // Wait for all tasks to complete
+
+        // get() waits for completion and propagates exceptions held by packaged_task.
         for (auto& future : futures) {
-            future.wait();
+            try {
+                future.get();
+            } catch (...) {
+                all_success = false;
+            }
         }
+        return all_success;
     }
     
     /**
@@ -1586,13 +1595,29 @@ private:
 	struct ThreadLocalCache {
 		// Iconv descriptor local cache (max 32 entries)
 		static constexpr size_t LOCAL_CACHE_SIZE = 32;
+		struct CacheKey {
+			std::string from;
+			std::string to;
+
+			bool operator==(const CacheKey& other) const noexcept {
+				return from == other.from && to == other.to;
+			}
+		};
+		struct CacheKeyHash {
+			size_t operator()(const CacheKey& key) const noexcept {
+				const size_t from_hash = std::hash<std::string>{}(key.from);
+				const size_t to_hash = std::hash<std::string>{}(key.to);
+				return from_hash ^ (to_hash + static_cast<size_t>(0x9e3779b9) +
+				                   (from_hash << 6) + (from_hash >> 2));
+			}
+		};
 		
 		// O(1) LRU cache implementation using list + unordered_map
 		// - list maintains LRU order: front = oldest, back = most recently used
-		// - map stores uint64_t hash key -> (descriptor, list iterator) for O(1) lookup
-		// - Using uint64_t keys eliminates string allocation/concatenation overhead
-		std::list<uint64_t> lru_order_;
-		std::unordered_map<uint64_t, std::pair<IconvSharedPtr, std::list<uint64_t>::iterator>> iconv_cache_;
+		// - map compares complete encoding names, so hash collisions cannot reuse
+		//   a descriptor belonging to another encoding pair
+		std::list<CacheKey> lru_order_;
+		std::unordered_map<CacheKey, std::pair<IconvSharedPtr, std::list<CacheKey>::iterator>, CacheKeyHash> iconv_cache_;
 		size_t eviction_count_ = 0;
 		uint64_t total_hit_count_ = 0;
 		
@@ -1602,16 +1627,17 @@ private:
 		
 		/**
 		 * @brief Get or cache an iconv descriptor in thread-local storage
-		 * @param key Pre-computed 64-bit hash key from MakeEncodingPairKey()
 		 * @param fromcode Source encoding
 		 * @param tocode Target encoding
 		 * @return Cached or newly created iconv descriptor
 		 * 
 		 * Time complexity: O(1) average for all operations
-		 * Memory: No string allocation for cache key
+		 * Cache keys retain both encoding names so a hash collision cannot cause
+		 * descriptor reuse for a different encoding pair.
 		 */
-		IconvSharedPtr GetOrCreateIconvDescriptor(uint64_t key, const char* fromcode,
+		IconvSharedPtr GetOrCreateIconvDescriptor(const char* fromcode,
 		                                          const char* tocode, bool* cache_hit = nullptr) {
+			CacheKey key{fromcode ? fromcode : "", tocode ? tocode : ""};
 			// Check if already in cache - O(1)
 			auto it = iconv_cache_.find(key);
 			if (it != iconv_cache_.end()) {
@@ -1667,7 +1693,7 @@ private:
 			if (lru_order_.empty()) return;
 			
 			// Front of list is the oldest entry - O(1)
-			uint64_t oldest_key = lru_order_.front();
+			CacheKey oldest_key = lru_order_.front();
 			
 			// Remove from cache map - O(1)
 			iconv_cache_.erase(oldest_key);
