@@ -155,7 +155,6 @@ add_test(NAME UniConvMixedStandard COMMAND UniConvMixedStandard)
 set(UNICONV_COMPILE_TEST_INCLUDE_DIRS
     "${PROJECT_SOURCE_DIR}/include"
     "${PROJECT_BINARY_DIR}/include"
-    "${PHMAP_INCLUDE_DIR}"
 )
 
 if(libiconv_BINARY_DIR)

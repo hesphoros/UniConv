@@ -56,17 +56,13 @@ def package_version(values, requested):
 def dependency_sources(build, values):
     # FetchContent overrides also allow the same script to verify offline builds.
     sources = {}
-    names = ["libiconv", "phmap", "googletest"]
+    names = ["libiconv", "googletest"]
     if enabled(values, "UNICONV_USE_SIMDUTF"):
         names.append("simdutf")
     for name in names:
         override = values.get("FETCHCONTENT_SOURCE_DIR_" + name.upper())
         default = Path(values.get("FETCHCONTENT_BASE_DIR", build / "_deps")) / (name + "-src")
         path = Path(override) if override else default
-        if name == "phmap" and values.get("PHMAP_INCLUDE_DIR"):
-            candidate = Path(values["PHMAP_INCLUDE_DIR"])
-            if (candidate / "parallel_hashmap/phmap.h").is_file():
-                path = candidate
         if not path.is_dir():
             raise ValueError("Dependency sources are missing: " + str(path))
         sources[name] = path.resolve()
@@ -106,7 +102,7 @@ def add_notices(prefix, sources):
     notices.mkdir()
     for name in ["LICENSE", "COPYING.LIB", "THIRD_PARTY_LICENSES.md"]:
         shutil.copy2(ROOT / name, notices / name)
-    licenses = {"libiconv": ["COPYING", "COPYING.LIB"], "phmap": ["LICENSE"],
+    licenses = {"libiconv": ["COPYING", "COPYING.LIB"],
                 "simdutf": ["LICENSE-APACHE", "LICENSE-MIT"]}
     for name, files in licenses.items():
         if name in sources:
@@ -208,7 +204,6 @@ def source_bundle(args, build, values, version, sources):
             "-DCMAKE_POSITION_INDEPENDENT_CODE=ON -DUNICONV_BUILD_TESTS=ON "
             "-DUNICONV_BUNDLE_DEPS=ON -DUNICONV_USE_SIMDUTF=ON "
             "-DFETCHCONTENT_SOURCE_DIR_LIBICONV=\"$PWD/deps/libiconv\" "
-            "-DPHMAP_INCLUDE_DIR=\"$PWD/deps/phmap\" "
             "-DFETCHCONTENT_SOURCE_DIR_SIMDUTF=\"$PWD/deps/simdutf\" "
             "-DFETCHCONTENT_SOURCE_DIR_GOOGLETEST=\"$PWD/deps/googletest\"\n"
             "cmake --build build --parallel 2\nctest --test-dir build --output-on-failure\n```\n\n"

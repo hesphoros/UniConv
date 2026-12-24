@@ -32,7 +32,7 @@ endif()
 option(UNICONV_BUILD_TESTS "Build tests" OFF) # 测试构建选项，默认关闭
 option(UNICONV_BUILD_BENCHMARKS "Build benchmarks" OFF) # 性能基准测试，默认关闭
 option(UNICONV_BUILD_SHARED "Build shared library instead of static" OFF) # 共享库构建选项，默认关闭
-option(UNICONV_NO_THREAD_LOCAL "Disable thread_local storage (may be required for some DLL builds)" OFF) # 线程局部存储选项，默认关闭
+option(UNICONV_NO_THREAD_LOCAL "Use function-local thread_local storage for DLL compatibility" OFF) # DLL 兼容缓存选项，默认关闭
 option(UNICONV_USE_SIMDUTF "Use simdutf for SIMD-accelerated UTF conversions (optional dependency)" OFF) # SIMD 加速选项，默认关闭
 option(UNICONV_BUNDLE_DEPS "Bundle all dependency static libraries into a single UniConv library" OFF) # 依赖合并选项，默认关闭
 
@@ -134,36 +134,6 @@ else()
     message(STATUS "UniConv: SIMD acceleration disabled (use -DUNICONV_USE_SIMDUTF=ON to enable)")
 endif()
 
-# ----------------------------------------------------------------------------
-# parallel-hashmap 依赖（高性能并发哈希表）
-# ----------------------------------------------------------------------------
-# 首先尝试查找系统安装的 parallel-hashmap（vcpkg 或系统包管理器）
-find_path(PHMAP_INCLUDE_DIR "parallel_hashmap/phmap.h")
-
-if(PHMAP_INCLUDE_DIR)
-    message(STATUS "UniConv: Found system parallel-hashmap: ${PHMAP_INCLUDE_DIR}")
-    set(UNICONV_HAS_SYSTEM_PHMAP TRUE)
-else()
-    message(STATUS "UniConv: System parallel-hashmap not found, using FetchContent")
-    
-    FetchContent_Declare(
-        phmap
-        GIT_REPOSITORY https://github.com/greg7mdp/parallel-hashmap.git
-        GIT_TAG        v2.0.0
-        GIT_SHALLOW    TRUE
-    )
-    
-    # parallel-hashmap 构建选项
-    set(PHMAP_BUILD_TESTS OFF CACHE BOOL "" FORCE)
-    set(PHMAP_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
-    
-    FetchContent_MakeAvailable(phmap)
-    
-    set(PHMAP_INCLUDE_DIR "${phmap_SOURCE_DIR}")
-    set(UNICONV_HAS_FETCHCONTENT_PHMAP TRUE)
-    message(STATUS "UniConv: parallel-hashmap fetched to ${PHMAP_INCLUDE_DIR}")
-endif()
-
 # ============================================================================
 # CMake 模块路径
 # ============================================================================
@@ -242,10 +212,6 @@ target_include_directories(UniConv
         $<INSTALL_INTERFACE:include>
     PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src
-)
-
-target_include_directories(UniConv SYSTEM PUBLIC
-    $<BUILD_INTERFACE:${PHMAP_INCLUDE_DIR}>
 )
 
 # 输出目录（仅主项目）
@@ -412,18 +378,13 @@ if(NOT UNICONV_IS_SUBPROJECT)
         message(STATUS "Install prefix set to: ${CMAKE_INSTALL_PREFIX}")
     endif()
 
-    # vcpkg 使用独立的安装前缀处理 debug/release，直接使用 lib 和 bin
-    # 非 vcpkg 构建时，为多配置生成器添加配置后缀
-    if(DEFINED VCPKG_TARGET_TRIPLET OR DEFINED ENV{VCPKG_TARGET_TRIPLET})
-        # vcpkg 构建：使用标准目录结构
-        set(UNICONV_INSTALL_LIBDIR "lib")
-        set(UNICONV_INSTALL_BINDIR "bin")
-    elseif(CMAKE_CONFIGURATION_TYPES)
-        # 非 vcpkg 多配置生成器：Visual Studio, Xcode, Ninja Multi-Config
+    # 为多配置生成器添加配置后缀
+    if(CMAKE_CONFIGURATION_TYPES)
+        # 多配置生成器：Visual Studio, Xcode, Ninja Multi-Config
         set(UNICONV_INSTALL_LIBDIR "lib/$<CONFIG>")
         set(UNICONV_INSTALL_BINDIR "bin/$<CONFIG>")
     else()
-        # 非 vcpkg 单配置生成器：Makefile, Ninja
+        # 单配置生成器：Makefile, Ninja
         if(CMAKE_BUILD_TYPE STREQUAL "Debug")
             set(UNICONV_INSTALL_CONFIG_SUFFIX "Debug")
         else()
@@ -466,12 +427,6 @@ if(NOT UNICONV_IS_SUBPROJECT)
             DESTINATION ${UNICONV_INSTALL_INCLUDEDIR}/UniConv
         )
     endif()
-
-    # UniConv.h includes phmap.h, so installed packages need these headers too.
-    install(DIRECTORY "${PHMAP_INCLUDE_DIR}/parallel_hashmap"
-        DESTINATION ${UNICONV_INSTALL_INCLUDEDIR}
-        FILES_MATCHING PATTERN "*.h"
-    )
 
     # 安装 iconv 目录下的头文件
     if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/include/iconv)

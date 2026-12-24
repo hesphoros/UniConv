@@ -167,10 +167,10 @@ include guard 必须位于所有 pragma 和声明之前：
 
 只有在出现以下需求时再拆出 include/UniConv/Macros.h：
 
-- 用户需要宏但不希望引入 iconv.h、parallel-hashmap 和线程相关头文件。
+- 用户需要宏但不希望引入 iconv.h 和线程相关头文件。
 - 宏接口需要独立版本管理。
 - 其他 UniConv 组件也需要复用这些宏。
-- 安装、vcpkg 和 FetchContent 可以同时维护两个公开入口。
+- CMake 安装和 FetchContent 消费方需要同时维护两个公开入口。
 
 拆分时应让 UniConv.h 包含 Macros.h，保证现有用户代码不变。
 

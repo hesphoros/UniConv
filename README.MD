@@ -24,10 +24,12 @@ UniConv 将 GNU libiconv 的编码广度（180+ 种字符集）与现代 C++ 高
 - **180+ 种编码** — UTF-8/16/32、GBK、Shift_JIS、ISO-8859、EBCDIC 等完整覆盖
 - **SIMD 加速** — 可选 [simdutf](https://github.com/simdutf/simdutf) 集成，UTF-8/16 互转 **3.3~5.1 GB/s**（4~12.5x 加速）
 - **多核并行批处理** — 4096 条数据并行转换达 **10.76 GB/s**（17.7x 加速比）
-- **无锁并发缓存** — [parallel-hashmap](https://github.com/greg7mdp/parallel-hashmap) 4-way 并行 + O(1) LRU 逐出
+- **线程安全缓存** — 每个线程独立维护编码转换描述符和 O(1) LRU 缓存
 - **零拷贝 I/O** — `string_view` 直传 iconv + `BufferLease` 零拷贝输出 + iconv 直写 `std::string`
 - **线程安全** — 所有公共 API 均可多线程直接调用
-- **跨平台** — Windows / Linux / macOS，vcpkg / FetchContent / 源码内嵌
+- **跨平台** — Windows / Linux / macOS，支持 FetchContent / 源码内嵌
+
+编码转换描述符按线程隔离，每线程最多缓存 32 个；同线程的实例共享缓存，描述符在逐出或线程退出时释放。UNICONV_NO_THREAD_LOCAL=ON 使用函数内的线程局部缓存。GetPoolStatistics() 的描述符命中/未命中统计按实例跨线程累计，缓存大小、逐出次数和平均命中次数则属于当前线程。
 
 ## 性能一览
 
@@ -59,8 +61,7 @@ UniConv 将 GNU libiconv 的编码广度（180+ 种字符集）与现代 C++ 高
 **安装**
 
 ```bash
-vcpkg install hesphoros-uniconv                            # vcpkg
-# 或 CMake FetchContent:
+# CMake FetchContent:
 # FetchContent_Declare(UniConv GIT_REPOSITORY https://github.com/hesphoros/UniConv.git GIT_TAG main)
 # FetchContent_MakeAvailable(UniConv)
 # target_link_libraries(your_target PRIVATE UniConv)
@@ -136,7 +137,6 @@ UTF-8 字面量有两种明确路线：
 | 依赖 | 用途 | 许可证 |
 |------|------|--------|
 | [GNU libiconv](https://www.gnu.org/software/libiconv/) | 编码转换引擎 | LGPL-2.1+ |
-| [parallel-hashmap](https://github.com/greg7mdp/parallel-hashmap) | 无锁并发哈希表 | Apache-2.0 |
 | [simdutf](https://github.com/simdutf/simdutf) *(可选)* | SIMD UTF 加速 | Apache-2.0 / MIT |
 
 **系统要求**：C++17 · CMake 3.16+ · Windows / Linux / macOS

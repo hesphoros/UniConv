@@ -70,7 +70,7 @@ SHA256SUMS
 
 选择与目标系统、CPU 架构及静态/动态链接方式匹配的包。Linux/macOS 使用 `.tar.gz`，Windows 使用 `.zip`。发布包均为 Release；Windows 消费方使用兼容 MSVC 工具链及 `/MD`，需要安装相应 Visual C++ Runtime。Debug、MinGW、Linux ARM64 和代码签名不在当前发布矩阵中。
 
-`build-info.json` 记录 UniConv 提交、实际依赖提交、工具链名称和构建开关。完整源码包额外包含构建使用的 libiconv-native、parallel-hashmap、simdutf 和 GoogleTest 源码及其许可证，`BUILD_FROM_SOURCE.md` 提供离线重建方法。GitHub 自动生成的 Source code 下载仅含本仓库；离线重建请使用带 `-sources` 的附件。
+`build-info.json` 记录 UniConv 提交、实际依赖提交、工具链名称和构建开关。完整源码包额外包含构建使用的 libiconv-native、simdutf 和 GoogleTest 源码及其许可证，`BUILD_FROM_SOURCE.md` 提供离线重建方法。GitHub 自动生成的 Source code 下载仅含本仓库；离线重建请使用带 `-sources` 的附件。
 
 校验附件，例如在 Linux：
 
@@ -97,7 +97,7 @@ cmake -S . -B build -DCMAKE_PREFIX_PATH=/absolute/path/to/UniConv-4.0.0-linux-x6
 cmake --build build --config Release
 ```
 
-头文件使用 `#include <UniConv/UniConv.h>`。无需单独安装 parallel-hashmap；编译选项和依赖由导出目标传播。若消费方源码包含中文窄字符串字面量，MSVC 项目自行设置 `/utf-8`。
+头文件使用 `#include <UniConv/UniConv.h>`。编译选项和依赖由导出目标传播。若消费方源码包含中文窄字符串字面量，MSVC 项目自行设置 `/utf-8`。
 
 动态包的应用部署需同时携带 UniConv 动态库。Windows 将 `bin/Release/UniConv.dll` 放到程序旁，或将该目录加入 `PATH`。Linux/macOS 将 `lib/Release` 纳入应用的运行时搜索路径；CMake 构建树消费端通常自动具有适当 RPATH，安装应用时仍应配置部署路径。
 

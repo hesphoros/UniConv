@@ -59,6 +59,147 @@ inline size_t portable_iconv(iconv_t cd, const char** inbuf, size_t* inbytesleft
     // libiconv-native and most systems use char** for the input buffer
     return iconv(cd, const_cast<char**>(inbuf), inbytesleft, outbuf, outbytesleft);
 }
+
+class IconvStateResetGuard {
+public:
+    explicit IconvStateResetGuard(iconv_t descriptor) noexcept : descriptor_(descriptor) {}
+
+    ~IconvStateResetGuard() noexcept {
+        if (descriptor_ != reinterpret_cast<iconv_t>(-1)) {
+            portable_iconv(descriptor_, nullptr, nullptr, nullptr, nullptr);
+        }
+    }
+
+    IconvStateResetGuard(const IconvStateResetGuard&) = delete;
+    IconvStateResetGuard& operator=(const IconvStateResetGuard&) = delete;
+
+private:
+    iconv_t descriptor_;
+};
+
+#if defined(__linux__) || defined(__APPLE__)
+std::string GetEnvironmentCodeSet() {
+    struct LocaleGuard {
+        explicit LocaleGuard(locale_t locale_value) noexcept : value(locale_value) {}
+        ~LocaleGuard() { if (value) freelocale(value); }
+        locale_t value;
+    } locale(newlocale(LC_CTYPE_MASK, "", nullptr));
+    if (!locale.value) {
+        return {};
+    }
+
+    const char* codeset = nl_langinfo_l(CODESET, locale.value);
+    return codeset ? codeset : "";
+}
+#endif
+
+ErrorCode ConvertWithIconv(iconv_t descriptor, std::string_view input,
+                           std::string& output, size_t initial_size) noexcept {
+    IconvStateResetGuard reset_guard(descriptor);
+    output.clear();
+
+    // Preserve the existing growth guard without truncating larger estimates.
+    constexpr size_t MAX_GROWABLE_SIZE = 10 * 1024 * 1024;
+    constexpr size_t MAX_ITERATIONS = 1000;
+
+    try {
+        output.resize(initial_size);
+    } catch (const std::bad_alloc&) {
+        return ErrorCode::OutOfMemory;
+    } catch (...) {
+        return ErrorCode::ConversionFailed;
+    }
+
+    size_t written = 0;
+    size_t iterations = 0;
+    const char* input_ptr = input.data();
+    size_t input_left = input.size();
+
+    auto grow_output = [&]() noexcept -> ErrorCode {
+        if (output.size() >= MAX_GROWABLE_SIZE) {
+            return ErrorCode::BufferTooSmall;
+        }
+        const size_t next_size = (std::max)(output.size() * 2, output.size() + size_t(512));
+        try {
+            output.resize(next_size);
+        } catch (const std::bad_alloc&) {
+            return ErrorCode::OutOfMemory;
+        } catch (...) {
+            return ErrorCode::ConversionFailed;
+        }
+        return ErrorCode::Success;
+    };
+
+    while (input_left > 0) {
+        if (++iterations > MAX_ITERATIONS) {
+            return ErrorCode::InternalError;
+        }
+
+        char* output_ptr = output.data() + written;
+        size_t output_left = output.size() - written;
+        const size_t converted = portable_iconv(descriptor, &input_ptr, &input_left,
+                                                &output_ptr, &output_left);
+        written = output.size() - output_left;
+
+        if (converted != static_cast<size_t>(-1)) {
+            continue;
+        }
+
+        switch (errno) {
+            case E2BIG: {
+                const ErrorCode grow_status = grow_output();
+                if (grow_status != ErrorCode::Success) {
+                    return grow_status;
+                }
+                break;
+            }
+            case EILSEQ:
+                return ErrorCode::InvalidSequence;
+            case EINVAL:
+                return ErrorCode::IncompleteSequence;
+            default:
+                return ErrorCode::ConversionFailed;
+        }
+    }
+
+    // Stateful target encodings can require a final shift sequence after all
+    // input has been consumed. Passing a null input buffer emits that sequence
+    // and returns the descriptor to its initial state.
+    for (;;) {
+        if (++iterations > MAX_ITERATIONS) {
+            return ErrorCode::InternalError;
+        }
+
+        char* output_ptr = output.data() + written;
+        size_t output_left = output.size() - written;
+        const size_t converted = portable_iconv(descriptor, nullptr, nullptr,
+                                                &output_ptr, &output_left);
+        written = output.size() - output_left;
+
+        if (converted != static_cast<size_t>(-1)) {
+            break;
+        }
+        if (errno != E2BIG) {
+            return ErrorCode::ConversionFailed;
+        }
+
+        const ErrorCode grow_status = grow_output();
+        if (grow_status != ErrorCode::Success) {
+            return grow_status;
+        }
+    }
+
+    try {
+        output.resize(written);
+    } catch (const std::bad_alloc&) {
+        output.clear();
+        return ErrorCode::OutOfMemory;
+    } catch (...) {
+        output.clear();
+        return ErrorCode::ConversionFailed;
+    }
+    return ErrorCode::Success;
+}
 } // anonymous namespace
 
 //==============================================================================
@@ -841,10 +982,8 @@ std::string UniConv::GetCurrentSystemEncoding() noexcept
 
 
 #if defined(__linux__) || defined(__APPLE__)
-	setlocale(LC_ALL, "");
-	char* locstr = setlocale(LC_CTYPE, NULL);
-	char* encoding = nl_langinfo(CODESET);
-	if (encoding && encoding[0] != '\0')
+	const std::string encoding = GetEnvironmentCodeSet();
+	if (!encoding.empty())
 		ss << encoding;
 #endif
 	if (ss.str().empty()) ss << "UTF-8";
@@ -867,10 +1006,8 @@ std::uint16_t UniConv::GetCurrentSystemEncodingCodePage() noexcept {
 	UINT codePage = GetACP();
 	return static_cast<std::uint16_t>(codePage);
 #elif defined(__linux__) || defined(__APPLE__)
-	setlocale(LC_ALL, "");
-	char* locstr = setlocale(LC_CTYPE, NULL);
-	char* encoding = nl_langinfo(CODESET);
-	if (encoding) {
+	const std::string encoding = GetEnvironmentCodeSet();
+	if (!encoding.empty()) {
 		auto it = m_encodingToCodePageMap.find(encoding);
 		if (it != m_encodingToCodePageMap.end())
 			return it->second;
@@ -1354,59 +1491,25 @@ std::wstring UniConv::ToWStringFromU16String(const char16_t* input)
 
 UniConv::IconvSharedPtr UniConv::GetIconvDescriptor(const char* fromcode, const char* tocode)
 {
-	// 参数有效性检查 - 预测参数通常有效
 	if (UNICONV_UNLIKELY(!fromcode || !tocode)) {
-        m_cacheMissCount.fetch_add(1, std::memory_order_relaxed);
         return nullptr;
     }
 
-    // 使用预计算哈希作为缓存键 - 避免字符串拼接分配
     const size_t from_len = strlen(fromcode);
-    const size_t to_len   = strlen(tocode);
+    const size_t to_len = strlen(tocode);
     const uint64_t key = detail::MakeEncodingPairKey(fromcode, from_len, tocode, to_len);
 
-    // Concurrent cache lookup using parallel-hashmap sharded buckets
-    // Try to find in cache (thread-safe read)
-    IconvCacheEntry entry;
-    if (UNICONV_LIKELY(m_iconvDescriptorCacheMap.if_contains(key, [&](const auto& item) {
-        entry = item.second;
-        item.second.UpdateAccess();
-    }))) {
-        // Cache hit - update statistics
+    // iconv descriptors carry mutable conversion state. Keep them in a
+    // per-thread cache so concurrent calls never operate on the same handle.
+    bool cache_hit = false;
+    IconvSharedPtr descriptor = GetCache().GetOrCreateIconvDescriptor(
+        key, fromcode, tocode, &cache_hit);
+    if (cache_hit) {
         m_cacheHitCount.fetch_add(1, std::memory_order_relaxed);
-        return entry.descriptor;
+    } else {
+        m_cacheMissCount.fetch_add(1, std::memory_order_relaxed);
     }
-
-    // Cache miss - need to create new descriptor
-    m_cacheMissCount.fetch_add(1, std::memory_order_relaxed);
-    
-    // Create new iconv descriptor
-    iconv_t cd = iconv_open(tocode, fromcode);
-    if (UNICONV_UNLIKELY(cd == reinterpret_cast<iconv_t>(-1))) {
-        #if defined(UNICONV_DEBUG_MODE) && UNICONV_DEBUG_MODE
-        // std::cout << "iconv_open error for " << fromcode << ">" << tocode << std::endl;
-        #endif
-        return nullptr;
-    }
-
-    // Create smart pointer with custom deleter (cross-platform safe)
-    // Cast iconv_t to void* for std::shared_ptr<void>
-    auto iconvPtr = std::shared_ptr<void>(static_cast<void*>(cd), IconvDeleter());
-    
-    // LRU cache size management (concurrent but not lock-free)
-    if (UNICONV_UNLIKELY(m_iconvDescriptorCacheMap.size() >= MAX_CACHE_SIZE)) {
-        EvictLRUCacheEntries();
-    }
-    
-    // Insert new cache entry (thread-safe insert or update)
-    IconvCacheEntry new_entry(iconvPtr);
-    m_iconvDescriptorCacheMap.insert_or_assign(key, std::move(new_entry));
-
-    #if defined(UNICONV_DEBUG_MODE) && UNICONV_DEBUG_MODE
-        // std::wcout << "Create and cached iconv descriptor: " << fromcode << ">" << tocode << std::endl;
-    #endif
-
-    return iconvPtr;
+    return descriptor;
 }
 
 std::pair<UniConv::BomEncoding, std::string_view> UniConv::DetectAndRemoveBom(const std::string_view& data)
@@ -1457,15 +1560,6 @@ std::pair<UniConv::BomEncoding, std::wstring_view> UniConv::DetectAndRemoveBom(c
     return { BomEncoding::None, data };
 }
 
-
-void UniConv::CleanupIconvCache() {
-    // Concurrent clear using phmap's thread-safe operations
-    m_iconvDescriptorCacheMap.clear();
-    
-    #if defined(UNICONV_DEBUG_MODE) && UNICONV_DEBUG_MODE
-        // std::cout << "iconv descriptor cache cleared" << std::endl;
-    #endif
-}
 
 std::string UniConv::ToString(UniConv::Encoding  enc) noexcept {
     int idx = static_cast<int>(enc);
@@ -1534,59 +1628,16 @@ StringResult UniConv::ConvertEncodingFast(const std::string& input,const char* f
         return StringResult::Failure(ErrorCode::ConversionFailed);
     }
 
-    iconv_t cd = static_cast<iconv_t>(descriptor.get());
-
-    const char* inbuf_ptr = input.data();
-    std::size_t inbuf_left = input.size();
-
     // 传入已解析的 EncodingId，避免 EstimateOutputSize 内部重复解析
     size_t estimated_size = EstimateOutputSizeById(input.size(),
                                                     static_cast<uint8_t>(from_id),
                                                     static_cast<uint8_t>(to_id));
     std::string result;
-    result.resize(estimated_size);
-
-    size_t written_total = 0;
-    constexpr int max_iterations = 100;
-    int iteration_count = 0;
-
-    while (UNICONV_LIKELY(inbuf_left > 0) && UNICONV_LIKELY(iteration_count++ < max_iterations)) {
-        char* outbuf_ptr = result.data() + written_total;
-        std::size_t outbuf_left = result.size() - written_total;
-
-        UNICONV_PREFETCH(outbuf_ptr, 1, 2);
-
-        std::size_t ret = portable_iconv(cd, &inbuf_ptr, &inbuf_left, &outbuf_ptr, &outbuf_left);
-
-        written_total = result.size() - outbuf_left;
-
-        if (UNICONV_UNLIKELY(static_cast<std::size_t>(-1) == ret)) {
-            int current_errno = errno;
-            switch (current_errno) {
-                case E2BIG: {
-                    if (UNICONV_UNLIKELY(result.size() >= 1048576 * 10)) {
-                        return StringResult::Failure(ErrorCode::BufferTooSmall);
-                    }
-                    result.resize(result.size() * 2);
-                    continue;
-                }
-                case EILSEQ:
-                    return StringResult::Failure(ErrorCode::InvalidSequence);
-                case EINVAL:
-                    return StringResult::Failure(ErrorCode::IncompleteSequence);
-                default:
-                    return StringResult::Failure(ErrorCode::ConversionFailed);
-            }
-        } else {
-            break;
-        }
+    const ErrorCode status = ConvertWithIconv(static_cast<iconv_t>(descriptor.get()),
+                                              input, result, estimated_size);
+    if (status != ErrorCode::Success) {
+        return StringResult::Failure(status);
     }
-
-    if (UNICONV_UNLIKELY(iteration_count >= max_iterations)) {
-        return StringResult::Failure(ErrorCode::InternalError);
-    }
-
-    result.resize(written_total);
     return StringResult::Success(std::move(result));
 }
 
@@ -1611,9 +1662,8 @@ IntResult UniConv::GetSystemCodePageFast() noexcept {
     UINT codepage = GetACP();
     return IntResult::Success(static_cast<int>(codepage));
 #elif defined(__linux__) || defined(__APPLE__)
-    setlocale(LC_ALL, "");
-    char* encoding = nl_langinfo(CODESET);
-    if (encoding) {
+    const std::string encoding = GetEnvironmentCodeSet();
+    if (!encoding.empty()) {
         auto it = m_encodingToCodePageMap.find(encoding);
         if (it != m_encodingToCodePageMap.end()) {
             return IntResult::Success(static_cast<int>(it->second));
@@ -1875,56 +1925,11 @@ StringResult UniConv::ConvertEncodingInternal(const std::string& input,const cha
         return StringResult::Failure(ErrorCode::InvalidSourceEncoding);
     }
 
-    // 准备转换参数
-    const char* inbuf = input.data();
-    size_t inbytesleft = input.size();
-
-    //  16 字节对齐的栈缓冲区，利于缓存行和 SIMD 操作
-    constexpr size_t CHUNK_SIZE = 8192;
-    alignas(16) char temp_chunk[CHUNK_SIZE];
-
-    // 转换循环
-    constexpr int MAX_ITERATIONS = 1000;  // 防止无限循环
-    int iteration_count = 0;
-
-    while (inbytesleft > 0 && iteration_count < MAX_ITERATIONS) {
-        char* outbuf = temp_chunk;
-        size_t outbytesleft = CHUNK_SIZE;
-        
-        size_t converted = portable_iconv(static_cast<iconv_t>(descriptor.get()), &inbuf, &inbytesleft,&outbuf, &outbytesleft);
-        
-        // 添加已转换的数据到结果
-        size_t chunk_converted = CHUNK_SIZE - outbytesleft;
-        if (chunk_converted > 0) {
-            try {
-                result.append(temp_chunk, chunk_converted);
-            } catch (...) {
-                return StringResult::Failure(ErrorCode::OutOfMemory);
-            }
-        }
-        
-        if (converted == (size_t)-1) {
-            switch (errno) {
-                case E2BIG:
-                    // 输出缓冲区满，继续下一轮
-                    continue;
-                case EILSEQ:
-                    return StringResult::Failure(ErrorCode::InvalidSequence);
-                case EINVAL:
-                    return StringResult::Failure(ErrorCode::IncompleteSequence);
-                default:
-                    return StringResult::Failure(ErrorCode::ConversionFailed);
-            }
-        }
-        
-        ++iteration_count;
+    const ErrorCode status = ConvertWithIconv(static_cast<iconv_t>(descriptor.get()),
+                                              input, result, estimated_size);
+    if (status != ErrorCode::Success) {
+        return StringResult::Failure(status);
     }
-    
-    if (iteration_count >= MAX_ITERATIONS) {
-        return StringResult::Failure(ErrorCode::InternalError);
-    }
-    
-    // 成功，返回结果
     return StringResult::Success(std::move(result));
 }
 
@@ -2022,36 +2027,6 @@ std::vector<StringResult> UniConv::ConvertEncodingBatch(const std::vector<std::s
     return results;
 }
 
-void UniConv::EvictLRUCacheEntries()
-{
-    // Concurrent eviction using phmap's thread-safe operations
-    if (m_iconvDescriptorCacheMap.empty()) {
-        return;
-    }
-    
-    constexpr size_t TARGET_SIZE = MAX_CACHE_SIZE * 3 / 4;  // 清理到75%容量
-    
-    // 收集所有条目及其访问时间和键（现在是uint64_t哈希值）
-    std::vector<std::pair<uint64_t, uint64_t>> entries;  // (timestamp, hash_key)
-    entries.reserve(m_iconvDescriptorCacheMap.size());
-    
-    // Thread-safe iteration using phmap
-    m_iconvDescriptorCacheMap.for_each([&](const auto& item) {
-        entries.emplace_back(item.second.last_used.load(std::memory_order_relaxed), item.first);
-    });
-    
-    // 按访问时间排序（最旧的在前）
-    std::sort(entries.begin(), entries.end());
-    
-    // 删除最旧的条目直到达到目标大小
-    size_t to_remove = m_iconvDescriptorCacheMap.size() - TARGET_SIZE;
-    for (size_t i = 0; i < to_remove && i < entries.size(); ++i) {
-        if (m_iconvDescriptorCacheMap.erase(entries[i].second)) {
-            m_cacheEvictionCount.fetch_add(1, std::memory_order_relaxed);
-        }
-    }
-}
-
 UniConv::PoolStats UniConv::GetPoolStatistics() const {
     PoolStats stats;
     stats.active_buffers = m_stringBufferPool.GetActiveBuffers();
@@ -2065,11 +2040,11 @@ UniConv::PoolStats UniConv::GetPoolStatistics() const {
         stats.hit_rate = 0.0;
     }
     
-    // Concurrent iconv cache statistics using phmap
-    stats.iconv_cache_size = m_iconvDescriptorCacheMap.size();
+    auto& cache = GetCache();
+    stats.iconv_cache_size = cache.Size();
     stats.iconv_cache_hits = m_cacheHitCount.load(std::memory_order_relaxed);
     stats.iconv_cache_misses = m_cacheMissCount.load(std::memory_order_relaxed);
-    stats.iconv_cache_evictions = m_cacheEvictionCount.load(std::memory_order_relaxed);
+    stats.iconv_cache_evictions = cache.EvictionCount();
     
     // 计算iconv命中率
     const uint64_t total_iconv_requests = stats.iconv_cache_hits + stats.iconv_cache_misses;
@@ -2078,11 +2053,8 @@ UniConv::PoolStats UniConv::GetPoolStatistics() const {
     
     // 计算平均命中次数
     if (stats.iconv_cache_size > 0) {
-        uint64_t total_hit_count = 0;
-        for (const auto& [key, entry] : m_iconvDescriptorCacheMap) {
-            total_hit_count += entry.hit_count.load(std::memory_order_relaxed);
-        }
-        stats.iconv_avg_hit_count = static_cast<double>(total_hit_count) / stats.iconv_cache_size;
+        stats.iconv_avg_hit_count = static_cast<double>(cache.TotalHitCount()) /
+                                    static_cast<double>(stats.iconv_cache_size);
     } else {
         stats.iconv_avg_hit_count = 0.0;
     }
@@ -2450,69 +2422,12 @@ ErrorCode UniConv::ConvertEncodingStatelessFast(std::string_view input, const ch
         return ErrorCode::ConversionFailed;
     }
 
-    const char* inbuf_ptr = input.data();
-    std::size_t inbuf_left = input.size();
-
     size_t estimated_size = EstimateOutputSizeById(input.size(),
                                                     static_cast<uint8_t>(from_id),
                                                     static_cast<uint8_t>(to_id));
-    try {
-        output.resize(estimated_size);
-    } catch (...) {
-        iconv_close(cd);
-        return ErrorCode::OutOfMemory;
-    }
-
-    size_t written_total = 0;
-    constexpr int max_iterations = 100;
-    int iteration_count = 0;
-
-    while (UNICONV_LIKELY(inbuf_left > 0) && UNICONV_LIKELY(iteration_count++ < max_iterations)) {
-        char* outbuf_ptr = output.data() + written_total;
-        std::size_t outbuf_left = output.size() - written_total;
-
-        std::size_t ret = portable_iconv(cd, &inbuf_ptr, &inbuf_left, &outbuf_ptr, &outbuf_left);
-        written_total = output.size() - outbuf_left;
-
-        if (UNICONV_UNLIKELY(static_cast<std::size_t>(-1) == ret)) {
-            int current_errno = errno;
-            switch (current_errno) {
-                case E2BIG: {
-                    if (UNICONV_UNLIKELY(output.size() >= 1048576 * 10)) {
-                        iconv_close(cd);
-                        return ErrorCode::BufferTooSmall;
-                    }
-                    try {
-                        output.resize(output.size() * 2);
-                    } catch (...) {
-                        iconv_close(cd);
-                        return ErrorCode::OutOfMemory;
-                    }
-                    continue;
-                }
-                case EILSEQ:
-                    iconv_close(cd);
-                    return ErrorCode::InvalidSequence;
-                case EINVAL:
-                    iconv_close(cd);
-                    return ErrorCode::IncompleteSequence;
-                default:
-                    iconv_close(cd);
-                    return ErrorCode::ConversionFailed;
-            }
-        } else {
-            break;
-        }
-    }
-
-    if (UNICONV_UNLIKELY(iteration_count >= max_iterations)) {
-        iconv_close(cd);
-        return ErrorCode::InternalError;
-    }
-
-    output.resize(written_total);
+    const ErrorCode status = ConvertWithIconv(cd, input, output, estimated_size);
     iconv_close(cd);
-    return ErrorCode::Success;
+    return status;
 }
 
 bool UniConv::ConvertEncoding(const std::string& input, const char* fromEncoding, const char* toEncoding, std::string& output) noexcept {
@@ -2587,79 +2502,17 @@ ErrorCode UniConv::ConvertEncodingFast(const std::string& input, const char* fro
 
     UNICONV_PREFETCH(input.data(), 0, 3);
 
-    const size_t from_len = strlen(fromEncoding);
-    const size_t to_len   = strlen(toEncoding);
-    const uint64_t key = detail::MakeEncodingPairKey(fromEncoding, from_len, toEncoding, to_len);
-
-    auto descriptor = GetCache().GetOrCreateIconvDescriptor(key, fromEncoding, toEncoding);
+    auto descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
     if (UNICONV_UNLIKELY(!descriptor)) {
-        descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
-        if (UNICONV_UNLIKELY(!descriptor)) {
-            return ErrorCode::ConversionFailed;
-        }
+        return ErrorCode::ConversionFailed;
     }
-
-    iconv_t cd = static_cast<iconv_t>(descriptor.get());
-
-    const char* inbuf_ptr = input.data();
-    std::size_t inbuf_left = input.size();
 
     // 传入已解析的 EncodingId，避免重复字符串解析
     size_t estimated_size = EstimateOutputSizeById(input.size(),
                                                     static_cast<uint8_t>(from_id),
                                                     static_cast<uint8_t>(to_id));
-    try {
-        output.resize(estimated_size);
-    } catch (...) {
-        return ErrorCode::OutOfMemory;
-    }
-
-    size_t written_total = 0;
-    constexpr int max_iterations = 100;
-    int iteration_count = 0;
-
-    while (UNICONV_LIKELY(inbuf_left > 0) && UNICONV_LIKELY(iteration_count++ < max_iterations)) {
-        char* outbuf_ptr = output.data() + written_total;
-        std::size_t outbuf_left = output.size() - written_total;
-
-        UNICONV_PREFETCH(outbuf_ptr, 1, 2);
-
-        std::size_t ret = portable_iconv(cd, &inbuf_ptr, &inbuf_left, &outbuf_ptr, &outbuf_left);
-
-        written_total = output.size() - outbuf_left;
-
-        if (UNICONV_UNLIKELY(static_cast<std::size_t>(-1) == ret)) {
-            int current_errno = errno;
-            switch (current_errno) {
-                case E2BIG: {
-                    if (UNICONV_UNLIKELY(output.size() >= 1048576 * 10)) {
-                        return ErrorCode::BufferTooSmall;
-                    }
-                    try {
-                        output.resize(output.size() * 2);
-                    } catch (...) {
-                        return ErrorCode::OutOfMemory;
-                    }
-                    continue;
-                }
-                case EILSEQ:
-                    return ErrorCode::InvalidSequence;
-                case EINVAL:
-                    return ErrorCode::IncompleteSequence;
-                default:
-                    return ErrorCode::ConversionFailed;
-            }
-        } else {
-            break;
-        }
-    }
-
-    if (UNICONV_UNLIKELY(iteration_count >= max_iterations)) {
-        return ErrorCode::InternalError;
-    }
-
-    output.resize(written_total);
-    return ErrorCode::Success;
+    return ConvertWithIconv(static_cast<iconv_t>(descriptor.get()), input, output,
+                            estimated_size);
 }
 
 // UTF-8 Conversion Series (output parameter versions)
@@ -3067,20 +2920,11 @@ bool UniConv::ConvertEncodingBatch(
         UNICONV_PREFETCH(inputs.data(), 0, 2);
     }
     
-    // 使用预计算哈希作为缓存键 - 批量转换只计算一次
-    const size_t from_len = strlen(fromEncoding);
-    const size_t to_len   = strlen(toEncoding);
-    const uint64_t key = detail::MakeEncodingPairKey(fromEncoding, from_len, toEncoding, to_len);
-    
-    // Try cache first (thread-safe in both modes)
-    auto descriptor = GetCache().GetOrCreateIconvDescriptor(key, fromEncoding, toEncoding);
+    // Resolve one thread-local descriptor for the entire batch.
+    auto descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
     if (UNICONV_UNLIKELY(!descriptor)) {
-        // Fallback to global cache
-        descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
-        if (UNICONV_UNLIKELY(!descriptor)) {
-            outputs.clear();
-            return false;
-        }
+        outputs.clear();
+        return false;
     }
     
     const EncodingId from_id = GetEncodingId(fromEncoding);
@@ -3110,65 +2954,14 @@ bool UniConv::ConvertEncodingBatch(
             continue;
         }
 
-        size_t estimated_size = EstimateOutputSizeById(input.size(),
-                                                       static_cast<uint8_t>(from_id),
-                                                       static_cast<uint8_t>(to_id));
-        try {
-            output.resize(estimated_size);
-        } catch (...) {
-            all_success = false;
-            continue;
-        }
-
-        const char* inbuf_ptr = input.data();
-        std::size_t inbuf_left = input.size();
-        size_t written_total = 0;
-        constexpr int max_iterations = 100;
-        int iteration_count = 0;
-        bool conversion_success = true;
-
-        while (UNICONV_LIKELY(inbuf_left > 0) && UNICONV_LIKELY(iteration_count++ < max_iterations)) {
-            char* outbuf_ptr = output.data() + written_total;
-            std::size_t outbuf_left = output.size() - written_total;
-
-            std::size_t ret = portable_iconv(cd, &inbuf_ptr, &inbuf_left, &outbuf_ptr, &outbuf_left);
-            written_total = output.size() - outbuf_left;
-
-            if (UNICONV_UNLIKELY(static_cast<std::size_t>(-1) == ret)) {
-                int current_errno = errno;
-                switch (current_errno) {
-                    case E2BIG:
-                        if (UNICONV_UNLIKELY(output.size() >= 1048576 * 10)) {
-                            conversion_success = false;
-                            break;
-                        }
-                        try {
-                            output.resize(output.size() * 2);
-                        } catch (...) {
-                            conversion_success = false;
-                            break;
-                        }
-                        continue;
-                    case EILSEQ:
-                    case EINVAL:
-                    default:
-                        conversion_success = false;
-                        break;
-                }
-                if (!conversion_success) break;
-            } else {
-                break;
-            }
-        }
-
-        if (UNICONV_UNLIKELY(!conversion_success || iteration_count >= max_iterations)) {
+        const size_t estimated_size = EstimateOutputSizeById(input.size(),
+                                                              static_cast<uint8_t>(from_id),
+                                                              static_cast<uint8_t>(to_id));
+        const ErrorCode status = ConvertWithIconv(cd, input, output, estimated_size);
+        if (status != ErrorCode::Success) {
             all_success = false;
             output.clear();
-        } else {
-            output.resize(written_total);
         }
-
-        portable_iconv(cd, nullptr, nullptr, nullptr, nullptr);
     }
 
     return all_success;
@@ -3279,21 +3072,11 @@ std::vector<StringResult> UniConv::ConvertEncodingBatchParallel(
         [this, &inputs, &results, fromEncoding, toEncoding,
          same_encoding, both_ascii, from_raw, to_raw](size_t start, size_t end) {
 
-            const size_t from_len = strlen(fromEncoding);
-            const size_t to_len   = strlen(toEncoding);
-            const uint64_t key = detail::MakeEncodingPairKey(fromEncoding, from_len, toEncoding, to_len);
-            IconvSharedPtr descriptor;
-            {
-                auto& cache = GetCache();
-                descriptor = cache.GetOrCreateIconvDescriptor(key, fromEncoding, toEncoding);
-            }
+            auto descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
             if (UNICONV_UNLIKELY(!descriptor)) {
-                descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
-                if (UNICONV_UNLIKELY(!descriptor)) {
-                    for (size_t i = start; i < end; ++i)
-                        results[i] = StringResult::Failure(ErrorCode::ConversionFailed);
-                    return;
-                }
+                for (size_t i = start; i < end; ++i)
+                    results[i] = StringResult::Failure(ErrorCode::ConversionFailed);
+                return;
             }
             iconv_t cd = static_cast<iconv_t>(descriptor.get());
 
@@ -3312,42 +3095,12 @@ std::vector<StringResult> UniConv::ConvertEncodingBatchParallel(
 
                 size_t estimated_size = EstimateOutputSizeById(input.size(), from_raw, to_raw);
                 std::string result;
-                result.resize(estimated_size);
-
-                const char* inbuf_ptr = input.data();
-                std::size_t inbuf_left = input.size();
-                size_t written_total = 0;
-                constexpr int max_iterations = 100;
-                int iteration_count = 0;
-                bool ok = true;
-
-                while (UNICONV_LIKELY(inbuf_left > 0) && UNICONV_LIKELY(iteration_count++ < max_iterations)) {
-                    char* outbuf_ptr = result.data() + written_total;
-                    std::size_t outbuf_left = result.size() - written_total;
-
-                    std::size_t ret = portable_iconv(cd, &inbuf_ptr, &inbuf_left, &outbuf_ptr, &outbuf_left);
-                    written_total = result.size() - outbuf_left;
-
-                    if (UNICONV_UNLIKELY(static_cast<std::size_t>(-1) == ret)) {
-                        int e = errno;
-                        if (e == E2BIG && result.size() < 1048576 * 10) {
-                            result.resize(result.size() * 2);
-                            continue;
-                        }
-                        ok = false;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-
-                if (UNICONV_UNLIKELY(!ok || iteration_count >= max_iterations)) {
-                    results[i] = StringResult::Failure(ErrorCode::ConversionFailed);
+                const ErrorCode status = ConvertWithIconv(cd, input, result, estimated_size);
+                if (UNICONV_UNLIKELY(status != ErrorCode::Success)) {
+                    results[i] = StringResult::Failure(status);
                 } else {
-                    result.resize(written_total);
                     results[i] = StringResult::Success(std::move(result));
                 }
-                portable_iconv(cd, nullptr, nullptr, nullptr, nullptr);
             }
         }, 
         min_chunk_size
@@ -3454,20 +3207,10 @@ bool UniConv::ConvertEncodingBatchParallel(
         [this, &inputs, &outputs, &all_success, fromEncoding, toEncoding,
          same_encoding, both_ascii, from_raw, to_raw](size_t start, size_t end) {
 
-            const size_t from_len = strlen(fromEncoding);
-            const size_t to_len   = strlen(toEncoding);
-            const uint64_t key = detail::MakeEncodingPairKey(fromEncoding, from_len, toEncoding, to_len);
-            IconvSharedPtr descriptor;
-            {
-                auto& cache = GetCache();
-                descriptor = cache.GetOrCreateIconvDescriptor(key, fromEncoding, toEncoding);
-            }
+            auto descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
             if (UNICONV_UNLIKELY(!descriptor)) {
-                descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
-                if (UNICONV_UNLIKELY(!descriptor)) {
-                    all_success.store(false, std::memory_order_relaxed);
-                    return;
-                }
+                all_success.store(false, std::memory_order_relaxed);
+                return;
             }
             iconv_t cd = static_cast<iconv_t>(descriptor.get());
             bool chunk_success = true;
@@ -3489,47 +3232,11 @@ bool UniConv::ConvertEncodingBatchParallel(
                 }
 
                 size_t estimated_size = EstimateOutputSizeById(input.size(), from_raw, to_raw);
-                try {
-                    output.resize(estimated_size);
-                } catch (...) {
-                    chunk_success = false;
-                    continue;
-                }
-
-                const char* inbuf_ptr = input.data();
-                std::size_t inbuf_left = input.size();
-                size_t written_total = 0;
-                constexpr int max_iterations = 100;
-                int iteration_count = 0;
-                bool ok = true;
-
-                while (UNICONV_LIKELY(inbuf_left > 0) && UNICONV_LIKELY(iteration_count++ < max_iterations)) {
-                    char* outbuf_ptr = output.data() + written_total;
-                    std::size_t outbuf_left = output.size() - written_total;
-
-                    std::size_t ret = portable_iconv(cd, &inbuf_ptr, &inbuf_left, &outbuf_ptr, &outbuf_left);
-                    written_total = output.size() - outbuf_left;
-
-                    if (UNICONV_UNLIKELY(static_cast<std::size_t>(-1) == ret)) {
-                        int e = errno;
-                        if (e == E2BIG && output.size() < 1048576 * 10) {
-                            try { output.resize(output.size() * 2); } catch (...) { ok = false; break; }
-                            continue;
-                        }
-                        ok = false;
-                        break;
-                    } else {
-                        break;
-                    }
-                }
-
-                if (UNICONV_UNLIKELY(!ok || iteration_count >= max_iterations)) {
+                const ErrorCode status = ConvertWithIconv(cd, input, output, estimated_size);
+                if (UNICONV_UNLIKELY(status != ErrorCode::Success)) {
                     chunk_success = false;
                     output.clear();
-                } else {
-                    output.resize(written_total);
                 }
-                portable_iconv(cd, nullptr, nullptr, nullptr, nullptr);
             }
 
             if (!chunk_success) {
@@ -3600,77 +3307,17 @@ ErrorCode UniConv::ConvertEncodingFast(std::string_view input, const char* fromE
 
     UNICONV_PREFETCH(input.data(), 0, 3);
 
-    const size_t from_len = strlen(fromEncoding);
-    const size_t to_len   = strlen(toEncoding);
-    const uint64_t key = detail::MakeEncodingPairKey(fromEncoding, from_len, toEncoding, to_len);
-
-    auto descriptor = GetCache().GetOrCreateIconvDescriptor(key, fromEncoding, toEncoding);
+    auto descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
     if (UNICONV_UNLIKELY(!descriptor)) {
-        descriptor = GetIconvDescriptor(fromEncoding, toEncoding);
-        if (UNICONV_UNLIKELY(!descriptor)) {
-            return ErrorCode::ConversionFailed;
-        }
+        return ErrorCode::ConversionFailed;
     }
 
-    iconv_t cd = static_cast<iconv_t>(descriptor.get());
-
     // [优化9] 直接用 string_view 的指针，不构造临时 std::string
-    const char* inbuf_ptr = input.data();
-    std::size_t inbuf_left = input.size();
-
     size_t estimated_size = EstimateOutputSizeById(input.size(),
                                                     static_cast<uint8_t>(from_id),
                                                     static_cast<uint8_t>(to_id));
-    try {
-        output.resize(estimated_size);
-    } catch (...) {
-        return ErrorCode::OutOfMemory;
-    }
-
-    size_t written_total = 0;
-    constexpr int max_iterations = 100;
-    int iteration_count = 0;
-
-    while (UNICONV_LIKELY(inbuf_left > 0) && UNICONV_LIKELY(iteration_count++ < max_iterations)) {
-        char* outbuf_ptr = output.data() + written_total;
-        std::size_t outbuf_left = output.size() - written_total;
-
-        std::size_t ret = portable_iconv(cd, &inbuf_ptr, &inbuf_left, &outbuf_ptr, &outbuf_left);
-
-        written_total = output.size() - outbuf_left;
-
-        if (UNICONV_UNLIKELY(static_cast<std::size_t>(-1) == ret)) {
-            int current_errno = errno;
-            switch (current_errno) {
-                case E2BIG: {
-                    if (UNICONV_UNLIKELY(output.size() >= 1048576 * 10)) {
-                        return ErrorCode::BufferTooSmall;
-                    }
-                    try {
-                        output.resize(output.size() * 2);
-                    } catch (...) {
-                        return ErrorCode::OutOfMemory;
-                    }
-                    continue;
-                }
-                case EILSEQ:
-                    return ErrorCode::InvalidSequence;
-                case EINVAL:
-                    return ErrorCode::IncompleteSequence;
-                default:
-                    return ErrorCode::ConversionFailed;
-            }
-        } else {
-            break;
-        }
-    }
-
-    if (UNICONV_UNLIKELY(iteration_count >= max_iterations)) {
-        return ErrorCode::InternalError;
-    }
-
-    output.resize(written_total);
-    return ErrorCode::Success;
+    return ConvertWithIconv(static_cast<iconv_t>(descriptor.get()), input, output,
+                            estimated_size);
 }
 
 bool UniConv::ToUtf8FromLocale(std::string_view input, std::string& output) noexcept {

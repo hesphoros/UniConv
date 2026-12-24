@@ -273,6 +273,187 @@ TEST_F(RobustnessTest, ThreadSafety_DifferentEncodingPairs) {
                                    << pairs.size() << " encoding pairs";
 }
 
+TEST_F(RobustnessTest, StatefulEncoding_ResetsBetweenConversions) {
+    const std::string input = "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"; // 日本語
+    auto first = conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP");
+    ASSERT_TRUE(first.IsSuccess());
+
+    auto second = conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP");
+    ASSERT_TRUE(second.IsSuccess());
+    EXPECT_EQ(second.GetValue(), first.GetValue());
+    ASSERT_GE(first.GetValue().size(), 6u);
+    EXPECT_EQ(first.GetValue().substr(0, 3), std::string("\x1b\x24\x42", 3));
+    EXPECT_EQ(first.GetValue().substr(first.GetValue().size() - 3),
+              std::string("\x1b\x28\x42", 3));
+
+    auto decoded = conv->ConvertEncodingFast(first.GetValue(), "ISO-2022-JP", "UTF-8");
+    ASSERT_TRUE(decoded.IsSuccess());
+    EXPECT_EQ(decoded.GetValue(), input);
+}
+
+TEST_F(RobustnessTest, ThreadSafety_SharedInstanceStatefulEncoding) {
+    constexpr int kThreads = 8;
+    constexpr int kIterations = 100;
+    const std::string input = "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"; // 日本語
+    auto expected = conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP");
+    ASSERT_TRUE(expected.IsSuccess());
+
+    std::atomic<int> failures{0};
+    std::atomic<int> ready{0};
+    std::atomic<bool> start{false};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int thread_index = 0; thread_index < kThreads; ++thread_index) {
+        threads.emplace_back([&] {
+            ready.fetch_add(1, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (int iteration = 0; iteration < kIterations; ++iteration) {
+                auto result = conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP");
+                if (!result.IsSuccess() || result.GetValue() != expected.GetValue()) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                std::string output;
+                if (conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP", output) != ErrorCode::Success ||
+                    output != expected.GetValue()) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                if (conv->ConvertEncodingFast(std::string_view(input), "UTF-8", "ISO-2022-JP", output) != ErrorCode::Success ||
+                    output != expected.GetValue()) {
+                    failures.fetch_add(1, std::memory_order_relaxed);
+                }
+                (void)conv->GetPoolStatistics();
+            }
+        });
+    }
+    while (ready.load(std::memory_order_acquire) != kThreads) std::this_thread::yield();
+    start.store(true, std::memory_order_release);
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    EXPECT_EQ(failures.load(std::memory_order_relaxed), 0);
+}
+
+TEST_F(RobustnessTest, StatefulEncoding_BatchUsesCompleteSequences) {
+    const std::string input = "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e"; // 日本語
+    auto expected = conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP");
+    ASSERT_TRUE(expected.IsSuccess());
+
+    // Cross the adaptive parallel threshold (10 KiB) so the second call
+    // exercises worker-local descriptors rather than the serial fallback.
+    std::vector<std::string> inputs(2048, input);
+    const auto results = conv->ConvertEncodingBatch(inputs, "UTF-8", "ISO-2022-JP");
+    ASSERT_EQ(results.size(), inputs.size());
+    for (const auto& result : results) {
+        ASSERT_TRUE(result.IsSuccess());
+        EXPECT_EQ(result.GetValue(), expected.GetValue());
+    }
+
+    const auto parallel_results = conv->ConvertEncodingBatchParallel(
+        inputs, "UTF-8", "ISO-2022-JP", 4);
+    ASSERT_EQ(parallel_results.size(), inputs.size());
+    for (const auto& result : parallel_results) {
+        ASSERT_TRUE(result.IsSuccess());
+        EXPECT_EQ(result.GetValue(), expected.GetValue());
+    }
+
+    std::vector<std::string> outputs;
+    ASSERT_TRUE(conv->ConvertEncodingBatch(inputs, "UTF-8", "ISO-2022-JP", outputs));
+    EXPECT_EQ(outputs, std::vector<std::string>(inputs.size(), expected.GetValue()));
+    ASSERT_TRUE(conv->ConvertEncodingBatchParallel(inputs, "UTF-8", "ISO-2022-JP", outputs, 4));
+    EXPECT_EQ(outputs, std::vector<std::string>(inputs.size(), expected.GetValue()));
+}
+
+TEST_F(RobustnessTest, StatefulEncoding_RecoversAfterFailedConversion) {
+    const std::string input = "\xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e";
+    const std::string expected = "\x1b\x24\x42\x46\x7c\x4b\x5c\x38\x6c\x1b\x28\x42";
+    for (const std::string& suffix : {std::string("\xff"), std::string("\xe6")}) {
+        const std::string malformed = input + suffix;
+        const ErrorCode error = suffix == "\xff" ? ErrorCode::InvalidSequence : ErrorCode::IncompleteSequence;
+        auto failed = conv->ConvertEncodingFast(malformed, "UTF-8", "ISO-2022-JP");
+        ASSERT_FALSE(failed.IsSuccess());
+        EXPECT_EQ(failed.GetErrorCode(), error);
+        auto recovered = conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP");
+        ASSERT_TRUE(recovered.IsSuccess());
+        EXPECT_EQ(recovered.GetValue(), expected);
+
+        std::string output;
+        EXPECT_EQ(conv->ConvertEncodingFast(malformed, "UTF-8", "ISO-2022-JP", output), error);
+        ASSERT_EQ(conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP", output), ErrorCode::Success);
+        EXPECT_EQ(output, expected);
+        EXPECT_EQ(conv->ConvertEncodingFast(std::string_view(malformed), "UTF-8", "ISO-2022-JP", output), error);
+        ASSERT_EQ(conv->ConvertEncodingFast(std::string_view(input), "UTF-8", "ISO-2022-JP", output), ErrorCode::Success);
+        EXPECT_EQ(output, expected);
+        ASSERT_EQ(conv->ConvertEncodingStatelessFast(input, "UTF-8", "ISO-2022-JP", output), ErrorCode::Success);
+        EXPECT_EQ(output, expected);
+    }
+
+    // The source decoder must also start fresh after an unterminated shift.
+    const std::string shifted_source = expected.substr(0, expected.size() - 3);
+    auto decoded = conv->ConvertEncodingFast(shifted_source, "ISO-2022-JP", "UTF-8");
+    ASSERT_TRUE(decoded.IsSuccess());
+    EXPECT_EQ(decoded.GetValue(), input);
+    decoded = conv->ConvertEncodingFast(std::string("ABC"), "ISO-2022-JP", "UTF-8");
+    ASSERT_TRUE(decoded.IsSuccess());
+    EXPECT_EQ(decoded.GetValue(), "ABC");
+}
+
+TEST_F(RobustnessTest, Cache_OverloadsCountHitsAndSurviveOtherInstanceDestruction) {
+    const std::string input = "\xe6\x97\xa5";
+    ASSERT_TRUE(conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP").IsSuccess());
+    const auto before = conv->GetPoolStatistics();
+    {
+        UniConv temporary;
+        ASSERT_TRUE(temporary.ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP").IsSuccess());
+    }
+    std::string output;
+    ASSERT_EQ(conv->ConvertEncodingFast(input, "UTF-8", "ISO-2022-JP", output), ErrorCode::Success);
+    ASSERT_EQ(conv->ConvertEncodingFast(std::string_view(input), "UTF-8", "ISO-2022-JP", output), ErrorCode::Success);
+    const auto after = conv->GetPoolStatistics();
+    EXPECT_EQ(after.iconv_cache_hits, before.iconv_cache_hits + 2);
+    EXPECT_EQ(after.iconv_cache_misses, before.iconv_cache_misses);
+}
+
+TEST_F(RobustnessTest, Regression_LargeEstimatedOutputIsNotClamped) {
+    const std::string input(6 * 1024 * 1024, 'A');
+    std::string output;
+    ASSERT_EQ(conv->ConvertEncodingFast(std::string_view(input), "UTF-8", "UTF-16LE", output), ErrorCode::Success);
+    EXPECT_EQ(output.size(), input.size() * 2);
+    auto restored = conv->ConvertEncodingFast(output, "UTF-16LE", "UTF-8");
+    ASSERT_TRUE(restored.IsSuccess());
+    EXPECT_EQ(restored.GetValue(), input);
+}
+
+TEST_F(RobustnessTest, ThreadSafety_LocaleQueriesDoNotChangeProcessLocale) {
+#if defined(__linux__) || defined(__APPLE__)
+    const char* current_locale = std::setlocale(LC_CTYPE, nullptr);
+    ASSERT_NE(current_locale, nullptr);
+    const std::string saved_locale(current_locale);
+    ASSERT_NE(std::setlocale(LC_CTYPE, "C"), nullptr);
+
+    constexpr int kThreads = 8;
+    std::atomic<int> failures{0};
+    std::vector<std::thread> threads;
+    threads.reserve(kThreads);
+    for (int thread_index = 0; thread_index < kThreads; ++thread_index) {
+        threads.emplace_back([&] {
+            if (UniConv::GetCurrentSystemEncoding().empty()) {
+                failures.fetch_add(1, std::memory_order_relaxed);
+            }
+            (void)UniConv::GetCurrentSystemEncodingCodePage();
+            (void)conv->GetSystemCodePageFast();
+        });
+    }
+    for (auto& thread : threads) {
+        thread.join();
+    }
+
+    EXPECT_EQ(failures.load(std::memory_order_relaxed), 0);
+    EXPECT_STREQ(std::setlocale(LC_CTYPE, nullptr), "C");
+    EXPECT_NE(std::setlocale(LC_CTYPE, saved_locale.c_str()), nullptr);
+#endif
+}
+
 // ----------------------------------------------------------------------------
 // 2.3 多线程使用各自独立实例
 // ----------------------------------------------------------------------------

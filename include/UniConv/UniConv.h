@@ -132,7 +132,6 @@
 #include <mutex>
 #include <memory>
 #include <algorithm>
-#include <parallel_hashmap/phmap.h>
 #include <functional>
 #include <cstdlib>
 #include <type_traits>
@@ -1580,7 +1579,9 @@ private:
 	//----------------------------------------------------------------------------------------------------------------------
 	/**
 	 * @brief Thread-local cache structure for high-performance conversions
-	 * @details Reduces contention on global caches and improves multi-threaded performance
+	 * @details Shared by UniConv instances on the same thread, with at most 32
+	 * descriptors per thread. Descriptors are released on eviction or thread exit;
+	 * destroying an instance does not clear another instance's cached descriptors.
 	 */
 	struct ThreadLocalCache {
 		// Iconv descriptor local cache (max 32 entries)
@@ -1592,6 +1593,8 @@ private:
 		// - Using uint64_t keys eliminates string allocation/concatenation overhead
 		std::list<uint64_t> lru_order_;
 		std::unordered_map<uint64_t, std::pair<IconvSharedPtr, std::list<uint64_t>::iterator>> iconv_cache_;
+		size_t eviction_count_ = 0;
+		uint64_t total_hit_count_ = 0;
 		
 		// System encoding cache
 		bool system_encoding_cached = false;
@@ -1607,14 +1610,18 @@ private:
 		 * Time complexity: O(1) average for all operations
 		 * Memory: No string allocation for cache key
 		 */
-		IconvSharedPtr GetOrCreateIconvDescriptor(uint64_t key, const char* fromcode, const char* tocode) {
+		IconvSharedPtr GetOrCreateIconvDescriptor(uint64_t key, const char* fromcode,
+		                                          const char* tocode, bool* cache_hit = nullptr) {
 			// Check if already in cache - O(1)
 			auto it = iconv_cache_.find(key);
 			if (it != iconv_cache_.end()) {
+				++total_hit_count_;
+				if (cache_hit) *cache_hit = true;
 				// Move to back of LRU list (most recently used) - O(1)
 				lru_order_.splice(lru_order_.end(), lru_order_, it->second.second);
 				return it->second.first;
 			}
+			if (cache_hit) *cache_hit = false;
 			
 			// Create new descriptor
 			iconv_t cd = iconv_open(tocode, fromcode);
@@ -1639,6 +1646,18 @@ private:
 			
 			return descriptor;
 		}
+
+		size_t Size() const noexcept {
+			return iconv_cache_.size();
+		}
+
+		size_t EvictionCount() const noexcept {
+			return eviction_count_;
+		}
+
+		uint64_t TotalHitCount() const noexcept {
+			return total_hit_count_;
+		}
 		
 	private:
 		/**
@@ -1655,11 +1674,12 @@ private:
 			
 			// Remove from LRU list - O(1)
 			lru_order_.pop_front();
+			++eviction_count_;
 		}
 	};
 
 	/**
-	 * @brief Get reference to the appropriate cache (thread-local or instance-level)
+	 * @brief Get the calling thread's shared descriptor cache
 	 * @return Reference to ThreadLocalCache
 	 * @details In UNICONV_NO_THREAD_LOCAL mode, use a DLL-safe function-local thread_local cache.
 	 * Otherwise returns class-level thread-local cache for better multi-threading performance.
@@ -1674,16 +1694,6 @@ private:
 
 #if UNICONV_NO_THREAD_LOCAL
 	static ThreadLocalCache& GetDllThreadLocalCache() noexcept;
-#endif
-
-	/**
-	 * @brief Get cache with lock (for UNICONV_NO_THREAD_LOCAL mode)
-	 * @details Legacy helper retained for compatibility.
-	 */
-#if UNICONV_NO_THREAD_LOCAL
-	inline std::unique_lock<std::mutex> GetCacheLock() const noexcept {
-		return std::unique_lock<std::mutex>(m_instanceCache.mutex);
-	}
 #endif
 
 	/**
@@ -1768,10 +1778,7 @@ public:
 	static constexpr const char* ENC_WCHAR     = "UTF-32LE";
 #endif
 
-	~UniConv() {
-		// clean iconv cache
-		CleanupIconvCache();
-	}
+	~UniConv() = default;
 /** Test Success */
 /***************************************************************************/
 /*========================= Get current encoding ==========================*/
@@ -2760,6 +2767,11 @@ public:
 	//---------------------------------------------------------------------------
 		/**
 		 * @brief Get statistics about the internal buffer pool and iconv cache.
+		 * @details iconv_cache_size, iconv_cache_evictions and iconv_avg_hit_count
+		 * describe the calling thread's cache, shared by all instances on that thread.
+		 * iconv_cache_hits, iconv_cache_misses and iconv_cache_hit_rate count this
+		 * instance's descriptor requests across all threads. Counters are sampled
+		 * independently and are not a synchronized snapshot during concurrent calls.
 		 * @return Pool statistics
 		 * @struct PoolStats
 		 */
@@ -2787,75 +2799,8 @@ private:
 	static const std::unordered_map<std::uint16_t,EncodingInfo>  m_encodingMap;                /*!< Encoding map           */
 	static const std::unordered_map<std::string,std::uint16_t>   m_encodingToCodePageMap;      /*!< Iconv code page map    */
 
-	// Concurrent LRU-like cache for iconv descriptors using parallel-hashmap
-	struct IconvCacheEntry {
-		IconvSharedPtr                         descriptor;
-		mutable std::atomic<uint64_t>  last_used{0};     // 最后使用时间戳
-		mutable std::atomic<uint32_t>  hit_count{0};     // 命中次数
-
-		IconvCacheEntry() = default;
-
-		IconvCacheEntry(IconvSharedPtr desc) : descriptor(std::move(desc)) {
-			last_used.store(GetCurrentTimestamp(), std::memory_order_relaxed);
-		}
-
-		// 复制构造函数
-		IconvCacheEntry(const IconvCacheEntry& other) : descriptor(other.descriptor) {
-			last_used.store(other.last_used.load(), std::memory_order_relaxed);
-			hit_count.store(other.hit_count.load(), std::memory_order_relaxed);
-		}
-
-		// 移动构造函数
-		IconvCacheEntry(IconvCacheEntry&& other) noexcept : descriptor(std::move(other.descriptor)) {
-			last_used.store(other.last_used.load(), std::memory_order_relaxed);
-			hit_count.store(other.hit_count.load(), std::memory_order_relaxed);
-		}
-
-		// 复制赋值运算符
-		IconvCacheEntry& operator=(const IconvCacheEntry& other) {
-			if (this != &other) {
-				descriptor = other.descriptor;
-				last_used.store(other.last_used.load(), std::memory_order_relaxed);
-				hit_count.store(other.hit_count.load(), std::memory_order_relaxed);
-			}
-			return *this;
-		}
-
-		// 移动赋值运算符
-		IconvCacheEntry& operator=(IconvCacheEntry&& other) noexcept {
-			if (this != &other) {
-				descriptor = std::move(other.descriptor);
-				last_used.store(other.last_used.load(), std::memory_order_relaxed);
-				hit_count.store(other.hit_count.load(), std::memory_order_relaxed);
-			}
-			return *this;
-		}
-
-		static uint64_t GetCurrentTimestamp() noexcept {
-			return static_cast<uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
-		}
-
-		void UpdateAccess() const noexcept {
-			last_used.store(GetCurrentTimestamp(), std::memory_order_relaxed);
-			hit_count.fetch_add(1, std::memory_order_relaxed);
-		}
-	};
-
-	// Concurrent parallel hash map for iconv descriptor cache (thread-safe sharded locking)
-	// Using uint64_t keys (pre-computed hash) instead of std::string for:
-	// - No string allocation/copy on each lookup
-	// - Faster hash computation (identity hash)
-	// - Reduced memory usage per entry
-	mutable phmap::parallel_flat_hash_map<uint64_t, IconvCacheEntry,
-		phmap::priv::hash_default_hash<uint64_t>,
-		phmap::priv::hash_default_eq<uint64_t>,
-		phmap::priv::Allocator<phmap::priv::Pair<const uint64_t, IconvCacheEntry>>,
-		4,  // 4-way parallel (16 submaps for better concurrency)
-		std::mutex> m_iconvDescriptorCacheMap;    /*!< Concurrent iconv descriptor cache with LRU */
-	static constexpr size_t                                      MAX_CACHE_SIZE = 128;         /*!< Increased cache size for better hit rate */
 	mutable std::atomic<uint64_t>                                m_cacheHitCount{0};           /*!< Cache hit statistics */
 	mutable std::atomic<uint64_t>                                m_cacheMissCount{0};          /*!< Cache miss statistics */
-	mutable std::atomic<uint64_t>                                m_cacheEvictionCount{0};      /*!< Cache eviction statistics */
 	static const  std::string                                    m_encodingNames[];            /*!< Encoding map           */
 	static std::string                                           m_defaultEncoding;            /*!< Current encoding       */
 	// 高性能字符串缓冲池
@@ -2865,14 +2810,7 @@ private:
 	mutable std::atomic<size_t>                                  m_poolCacheHits{0};           /*!< Pool cache hit count   */
 	mutable std::atomic<ApiLayerMode>                            m_apiLayerMode{ApiLayerMode::Convenience}; /*!< API layer mode */
 	
-#if UNICONV_NO_THREAD_LOCAL
-	// When thread_local is disabled (e.g., in DLL builds), use instance member with mutex protection
-	struct InstanceCache {
-		mutable std::mutex mutex;
-		ThreadLocalCache cache;
-	};
-	mutable InstanceCache                                        m_instanceCache;              /*!< Instance-level cache with mutex protection (non-thread-local) */
-#else
+#if !UNICONV_NO_THREAD_LOCAL
 	// Thread-local cache instance for improved multi-threaded performance
 	static thread_local ThreadLocalCache                         t_cache;                      /*!< Thread-local cache for iconv descriptors and temp buffers */
 #endif
@@ -2928,8 +2866,6 @@ private:
 	 * @return The iconv descriptor as an IconvSharedPtr.
 	 */
 	UNICONV_HOT IconvSharedPtr                GetIconvDescriptor(const char* fromcode, const char* tocode);
-	void                                      EvictLRUCacheEntries();
-	void                                      CleanupIconvCache();
 
 	std::pair<BomEncoding, std::string_view>  DetectAndRemoveBom(const std::string_view& data);
 	std::pair<BomEncoding, std::wstring_view> DetectAndRemoveBom(const std::wstring_view& data);
